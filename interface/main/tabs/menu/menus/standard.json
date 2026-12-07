@@ -1682,7 +1682,7 @@
                         ]
                     },
                     {
-                        "label": "FQHC Denials",
+                        "label": "Denials",
                         "menu_id": "rep0",
                         "target": "rep",
                         "url": "/interface/reports/fqhc_denials_viewer.php",
