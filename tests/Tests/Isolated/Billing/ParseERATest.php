@@ -12,6 +12,8 @@ declare(strict_types=1);
 
 namespace OpenEMR\Tests\Isolated\Billing;
 
+use OpenEMR\Billing\DenialResolutionHint;
+use OpenEMR\Billing\EraRemarkResolver;
 use OpenEMR\Billing\ParseERA;
 use PHPUnit\Framework\TestCase;
 
@@ -340,5 +342,65 @@ class ParseERATest extends TestCase
             $this->getPayerLoopFixture('N1*PR*TEST PAYER*XV*N104ID~', 'REF*TJ*SOMEOTHERID~')
         );
         $this->assertSame('N104ID', $out['payer_id']);
+    }
+
+    public function testSyntheticCo16EraIncludesM76DiagnosisRemarkAndHint(): void
+    {
+        $fixturePath = dirname(__DIR__, 3) . '/Fixtures/ERA/co16_missing_diagnosis.835';
+        $fixture = file_get_contents($fixturePath);
+        $this->assertIsString($fixture);
+
+        $era = $this->parseFixture($fixture);
+        $service = $this->firstSvc($era);
+        $adjustment = $this->firstAdj($service);
+
+        $this->assertSame('DEMO-202290', $era['our_claim_id']);
+        $this->assertSame('90853', $service['code']);
+        $this->assertSame('U1', $service['mod']);
+        $this->assertSame('CO', $adjustment['group_code']);
+        $this->assertSame('16', $adjustment['reason_code']);
+        $this->assertSame('M76', $service['remark']);
+        $this->assertSame(
+            'Verify the claim has a complete, valid diagnosis supported by the documentation and linked to the service; correct the claim and resubmit it.',
+            DenialResolutionHint::forRarc($service['remark'])
+        );
+    }
+
+    public function testM51ResolutionHintRequiresProcedureCodeVerification(): void
+    {
+        $this->assertSame(
+            'Verify the submitted procedure code against the medical record and payer requirements; correct it only if documentation supports the change, then submit a corrected claim.',
+            DenialResolutionHint::forRarc('M51')
+        );
+    }
+
+    public function testN286ResolutionHintRequiresReferringProviderIdentifierVerification(): void
+    {
+        $this->assertSame(
+            'Verify the referring provider\'s primary identifier against provider records and payer requirements; correct it only if documentation supports the change, then submit a corrected claim.',
+            DenialResolutionHint::forRarc('N286')
+        );
+    }
+
+    public function testEraRemarkResolverMatchesClaimAndService(): void
+    {
+        $fixturePath = dirname(__DIR__, 3) . '/Fixtures/ERA/co16_missing_diagnosis.835';
+
+        $this->assertSame(
+            'M76',
+            EraRemarkResolver::findServiceRemarkCode($fixturePath, 'DEMO-202290', '90853', 'U1', 'CO-16')
+        );
+        $this->assertSame(
+            '',
+            EraRemarkResolver::findServiceRemarkCode($fixturePath, 'DEMO-202290', '90853', '', 'CO-16')
+        );
+        $this->assertSame(
+            '',
+            EraRemarkResolver::findServiceRemarkCode($fixturePath, 'OTHER-202290', '90853', 'U1', 'CO-16')
+        );
+        $this->assertSame(
+            '',
+            EraRemarkResolver::findServiceRemarkCode($fixturePath, 'DEMO-202290', '90853', 'U1', 'CO-18')
+        );
     }
 }

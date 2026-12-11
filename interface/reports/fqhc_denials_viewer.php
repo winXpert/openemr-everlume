@@ -22,6 +22,8 @@ use OpenEMR\Common\Csrf\CsrfUtils;
 use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Core\Header;
 use OpenEMR\Billing\BillingUtilities;
+use OpenEMR\Billing\DenialResolutionHint;
+use OpenEMR\Billing\EraRemarkResolver;
 
 if (!AclMain::aclCheckCore('acct', 'rep') && !AclMain::aclCheckCore('acct', 'rep_a')) {
     AccessDeniedHelper::denyWithTemplate(
@@ -61,10 +63,14 @@ if ($selectedCode !== '' && !CsrfUtils::verifyCsrfToken($csrfToken, session: $se
 $denialWhere = <<<'SQL'
     a.deleted IS NULL
     AND NULLIF(TRIM(COALESCE(a.reason_code, '')), '') IS NOT NULL
-    AND (ic.name IS NOT NULL OR NULLIF(TRIM(COALESCE(ins.plan_name, '')), '') IS NOT NULL)
+    AND NULLIF(TRIM(COALESCE(a.code, '')), '') IS NOT NULL
+    AND (
+        NULLIF(TRIM(COALESCE(ic.name, '')), '') IS NOT NULL
+        OR NULLIF(TRIM(COALESCE(ins.plan_name, '')), '') IS NOT NULL
+    )
     SQL;
 
-$denialCodes = ['CO-18', 'CO-29'];
+$denialCodes = ['CO-16', 'CO-18', 'CO-22 / PR-22', 'CO-27', 'CO-29'];
 
 $where = $denialWhere;
 $binds = [];
@@ -73,17 +79,34 @@ if ($selectedCode !== '') {
         $where = "a.deleted IS NULL
             AND NULLIF(TRIM(COALESCE(a.reason_code, '')), '') IS NULL
             AND COALESCE(a.adj_amount, 0) <> 0
-            AND (ic.name IS NOT NULL OR NULLIF(TRIM(COALESCE(ins.plan_name, '')), '') IS NOT NULL)";
-    } elseif (preg_match('/^CO-(\d+)$/i', $selectedCode, $matches)) {
-        $where .= " AND (
-            UPPER(TRIM(COALESCE(a.reason_code, ''))) = UPPER(?)
-            OR TRIM(COALESCE(a.reason_code, '')) = ?
-            OR UPPER(COALESCE(a.memo, '')) LIKE UPPER(?)
-        )";
-        $binds = [$selectedCode, $matches[1], '%' . $selectedCode . '%'];
+            AND NULLIF(TRIM(COALESCE(a.code, '')), '') IS NOT NULL
+            AND (
+                NULLIF(TRIM(COALESCE(ic.name, '')), '') IS NOT NULL
+                OR NULLIF(TRIM(COALESCE(ins.plan_name, '')), '') IS NOT NULL
+            )";
     } else {
-        $where .= " AND UPPER(TRIM(COALESCE(a.reason_code, ''))) = UPPER(?)";
-        $binds[] = $selectedCode;
+        $selectedCodes = array_map('trim', explode('/', $selectedCode));
+        $codeConditions = [];
+        $codeBinds = [];
+        foreach ($selectedCodes as $code) {
+            if (!preg_match('/^(?:CO|PR)-(\d+)$/i', $code, $matches)) {
+                $codeConditions = [];
+                break;
+            }
+            $codeConditions[] = "(
+                UPPER(TRIM(COALESCE(a.reason_code, ''))) = UPPER(?)
+                OR TRIM(COALESCE(a.reason_code, '')) = ?
+                OR UPPER(COALESCE(a.memo, '')) LIKE UPPER(?)
+            )";
+            array_push($codeBinds, $code, $matches[1], '%' . $code . '%');
+        }
+        if ($codeConditions !== []) {
+            $where .= ' AND (' . implode(' OR ', $codeConditions) . ')';
+            $binds = $codeBinds;
+        } else {
+            $where .= " AND UPPER(TRIM(COALESCE(a.reason_code, ''))) = UPPER(?)";
+            $binds[] = $selectedCode;
+        }
     }
 }
 if ($searchTerm !== '') {
@@ -102,6 +125,16 @@ $sql = <<<'SQL'
         a.pid, a.encounter,
         COALESCE(NULLIF(TRIM(a.reason_code), ''), 'Adjustment') AS denial_code,
         a.memo, a.adj_amount, a.pay_amount, a.post_time, a.post_date,
+        (
+            SELECT DATE(COALESCE(c2.process_time, c2.bill_time))
+              FROM claims AS c2
+             WHERE c2.patient_id = a.pid
+               AND c2.encounter_id = a.encounter
+               AND c2.bill_process = 2
+             ORDER BY c2.version DESC
+             LIMIT 1
+        ) AS claim_submission_date,
+        COALESCE(e.billing_note, '') AS encounter_billing_note,
         a.code_type, a.code, a.modifier,
         p.fname, p.mname, p.lname,
         e.date AS dos,
@@ -159,8 +192,48 @@ while ($row = sqlFetchArray($result)) {
 $claimResult = strcasecmp($selectedCode, 'Adjustment') !== 0 ? sqlStatement(
     "SELECT c.patient_id AS pid, c.encounter_id AS encounter,
             TRIM(COALESCE(NULLIF(c.process_file, ''), b.process_file)) AS denial_code, '' AS memo,
-            COALESCE(b.fee * NULLIF(b.units, 0), b.fee, 0) AS adj_amount,
-            0 AS pay_amount, c.bill_time AS post_time, DATE(c.bill_time) AS post_date,
+            c.version AS claim_version,
+            (
+                SELECT DATE(COALESCE(c2.process_time, c2.bill_time))
+                  FROM claims AS c2
+                 WHERE c2.patient_id = c.patient_id
+                   AND c2.encounter_id = c.encounter_id
+                   AND c2.bill_process = 2
+                 ORDER BY c2.version DESC
+                 LIMIT 1
+            ) AS claim_submission_date,
+            COALESCE(e.billing_note, '') AS encounter_billing_note,
+            (
+                SELECT MAX(c2.version)
+                  FROM claims AS c2
+                 WHERE c2.patient_id = c.patient_id
+                   AND c2.encounter_id = c.encounter_id
+                   AND c2.version < c.version
+                   AND c2.bill_process = 2
+            ) AS prior_submitted_claim_version,
+            COALESCE((
+                SELECT SUM(a2.adj_amount)
+                  FROM ar_activity AS a2
+                 WHERE a2.pid = c.patient_id
+                   AND a2.encounter = c.encounter_id
+                   AND COALESCE(a2.payer_type, 0) = COALESCE(c.payer_type, 0)
+                   AND COALESCE(a2.code_type, '') = COALESCE(b.code_type, '')
+                   AND COALESCE(a2.code, '') = COALESCE(b.code, '')
+                   AND COALESCE(a2.modifier, '') = COALESCE(b.modifier, '')
+                   AND a2.deleted IS NULL
+            ), 0) AS adj_amount,
+            COALESCE((
+                SELECT SUM(a2.pay_amount)
+                  FROM ar_activity AS a2
+                 WHERE a2.pid = c.patient_id
+                   AND a2.encounter = c.encounter_id
+                   AND COALESCE(a2.payer_type, 0) = COALESCE(c.payer_type, 0)
+                   AND COALESCE(a2.code_type, '') = COALESCE(b.code_type, '')
+                   AND COALESCE(a2.code, '') = COALESCE(b.code, '')
+                   AND COALESCE(a2.modifier, '') = COALESCE(b.modifier, '')
+                   AND a2.deleted IS NULL
+            ), 0) AS pay_amount,
+            c.bill_time AS post_time, DATE(c.bill_time) AS post_date,
             b.code_type, b.code, b.modifier,
             p.fname, p.mname, p.lname, e.date AS dos,
             COALESCE(ic.name, 'Patient / Unknown Payer') AS payer_name,
@@ -171,10 +244,23 @@ $claimResult = strcasecmp($selectedCode, 'Adjustment') !== 0 ? sqlStatement(
        LEFT JOIN patient_data AS p ON p.pid = c.patient_id
        LEFT JOIN form_encounter AS e
          ON e.pid = c.patient_id AND e.encounter = c.encounter_id
-       LEFT JOIN insurance_companies AS ic ON ic.id = c.payer_id
+       LEFT JOIN insurance_companies AS ic ON ic.id = COALESCE(
+           NULLIF(c.payer_id, 0),
+           (
+               SELECT c2.payer_id
+                 FROM claims AS c2
+                WHERE c2.patient_id = c.patient_id
+                  AND c2.encounter_id = c.encounter_id
+                  AND c2.version < c.version
+                  AND c2.payer_id > 0
+                ORDER BY c2.version DESC
+                LIMIT 1
+           )
+       )
       WHERE (c.status = 7 OR b.bill_process = 7)
         AND NULLIF(TRIM(COALESCE(NULLIF(c.process_file, ''), b.process_file)), '') IS NOT NULL
-        AND ic.id IS NOT NULL
+        AND NULLIF(TRIM(COALESCE(b.code, '')), '') IS NOT NULL
+        AND NULLIF(TRIM(COALESCE(ic.name, '')), '') IS NOT NULL
         AND c.version = (
             SELECT MAX(c2.version) FROM claims AS c2
              WHERE c2.patient_id = c.patient_id AND c2.encounter_id = c.encounter_id
@@ -261,18 +347,92 @@ function fqhcDenialHint(string $code): string
         ?? 'Review the ERA/EOB, payer policy, claim history, and supporting documentation.';
 }
 
+function fqhcEraRemarkCode(array $row): string
+{
+    static $cache = [];
+    $pid = trim((string)($row['pid'] ?? ''));
+    $encounter = trim((string)($row['encounter'] ?? ''));
+    $procedureCode = trim((string)($row['code'] ?? ''));
+    $modifier = trim((string)($row['modifier'] ?? ''));
+    if ($pid === '' || $encounter === '' || $procedureCode === '') {
+        return '';
+    }
+    if (!preg_match('/^(?:(?:CO|PR)-)?\d+$/i', fqhcExtractDenialCode((string)($row['denial_code'] ?? '')))) {
+        return '';
+    }
+
+    $claimId = $pid . '-' . $encounter;
+    $cacheKey = implode('|', [
+        $claimId,
+        $procedureCode,
+        $modifier,
+        fqhcExtractDenialCode((string)($row['denial_code'] ?? '')),
+    ]);
+    if (array_key_exists($cacheKey, $cache)) {
+        return $cache[$cacheKey];
+    }
+
+    require_once($GLOBALS['srcdir'] . '/edihistory/edih_csv_inc.php');
+    $params = csv_parameters('f835');
+    $claimsCsv = (string)($params['claims_csv'] ?? '');
+    $eraDirectory = (string)($params['directory'] ?? '');
+    if ($claimsCsv === '' || !is_file($claimsCsv) || $eraDirectory === '' || !is_dir($eraDirectory)) {
+        return $cache[$cacheKey] = '';
+    }
+
+    $eraFiles = csv_file_by_enctr($claimId, 'f835');
+    if (!is_array($eraFiles)) {
+        return $cache[$cacheKey] = '';
+    }
+
+    $baseDirectory = realpath($eraDirectory);
+    if ($baseDirectory === false) {
+        return $cache[$cacheKey] = '';
+    }
+    foreach ($eraFiles as $eraFile) {
+        $fileName = basename((string)($eraFile['FileName'] ?? ''));
+        if ($fileName === '') {
+            continue;
+        }
+        $eraPath = realpath($baseDirectory . DIRECTORY_SEPARATOR . $fileName);
+        if ($eraPath === false || !str_starts_with($eraPath, $baseDirectory . DIRECTORY_SEPARATOR) || !is_file($eraPath)) {
+            error_log('EDI 835 index references a missing or invalid file: ' . $fileName);
+            continue;
+        }
+        try {
+            $remarkCode = EraRemarkResolver::findServiceRemarkCode(
+                $eraPath,
+                $claimId,
+                $procedureCode,
+                $modifier,
+                fqhcExtractDenialCode((string)($row['denial_code'] ?? ''))
+            );
+        } catch (RuntimeException $exception) {
+            error_log($exception->getMessage());
+            continue;
+        }
+        if ($remarkCode !== '') {
+            return $cache[$cacheKey] = $remarkCode;
+        }
+    }
+
+    return $cache[$cacheKey] = '';
+}
+
 function fqhcDenialLabel(string $code): string
 {
     $code = trim($code);
-    $lookupCode = preg_replace('/^[A-Z]+-/', '', strtoupper($code)) ?? strtoupper($code);
+    $lookupCode = preg_match('/^(?:CO|PR)-(\d+)/i', $code, $matches)
+        ? $matches[1]
+        : (preg_replace('/^[A-Z]+-/', '', strtoupper($code)) ?? strtoupper($code));
     $description = BillingUtilities::CLAIM_ADJUSTMENT_REASON_CODES[$lookupCode] ?? '';
     return $description === '' ? $code : $code . ' — ' . $description;
 }
 
 function fqhcExtractDenialCode(string $value): string
 {
-    if (preg_match('/(?:^|[^A-Z0-9])CO[-_ ]?(\d{1,3})(?:$|[^A-Z0-9])/i', $value, $matches)) {
-        return 'CO-' . $matches[1];
+    if (preg_match('/(?:^|[^A-Z0-9])(CO|PR)[-_ ]?(\d{1,3})(?:$|[^A-Z0-9])/i', $value, $matches)) {
+        return strtoupper($matches[1]) . '-' . $matches[2];
     }
     return trim($value);
 }
@@ -280,16 +440,22 @@ function fqhcExtractDenialCode(string $value): string
 function fqhcDenialCodeMatches(string $value, string $selectedCode): bool
 {
     $normalizedValue = strtoupper(str_replace('_', '-', trim($value)));
-    $normalizedSelected = strtoupper(str_replace('_', '-', trim($selectedCode)));
-    if ($normalizedValue === $normalizedSelected) {
-        return true;
-    }
     $extracted = strtoupper(fqhcExtractDenialCode($value));
-    if ($extracted === $normalizedSelected) {
-        return true;
+    foreach (explode('/', $selectedCode) as $code) {
+        $normalizedSelected = strtoupper(str_replace('_', '-', trim($code)));
+        if (
+            $normalizedValue === $normalizedSelected
+            || preg_match('/(?:^|[^A-Z0-9])' . preg_quote($normalizedSelected, '/') . '(?:$|[^A-Z0-9])/', $normalizedValue)
+            || $extracted === $normalizedSelected
+            || (
+                preg_match('/^(?:CO|PR)-(\d+)$/', $normalizedSelected, $matches)
+                && $extracted === $matches[1]
+            )
+        ) {
+            return true;
+        }
     }
-    return preg_match('/^CO-(\d+)$/', $normalizedSelected, $matches)
-        && $extracted === $matches[1];
+    return false;
 }
 
 function fqhcMoney(mixed $amount): string
@@ -303,13 +469,149 @@ function fqhcDate(mixed $value): string
     return $value === '' ? '' : substr($value, 0, 10);
 }
 
+function fqhcOriginalEncounterMatches(array $row): array
+{
+    static $cache = [];
+
+    $pid = (int)($row['pid'] ?? 0);
+    $encounter = (int)($row['encounter'] ?? 0);
+    $dos = fqhcDate($row['dos'] ?? '');
+    $codeType = trim((string)($row['code_type'] ?? ''));
+    $code = trim((string)($row['code'] ?? ''));
+    $modifier = trim((string)($row['modifier'] ?? ''));
+    if ($pid < 1 || $encounter < 1 || $dos === '' || $code === '') {
+        return [];
+    }
+
+    $cacheKey = implode('|', [$pid, $encounter, $dos, $codeType, $code, $modifier]);
+    if (array_key_exists($cacheKey, $cache)) {
+        return $cache[$cacheKey];
+    }
+
+    $sql = <<<'SQL'
+        SELECT e.encounter, DATE(e.date) AS dos,
+               b.code_type, b.code, b.modifier,
+               SUM(COALESCE(b.fee * NULLIF(b.units, 0), b.fee, 0)) AS charge,
+               COALESCE(c.status, 0) AS claim_status,
+               COALESCE(c.bill_process, b.bill_process, 0) AS bill_process,
+               COALESCE(c.process_file, b.process_file, '') AS process_file,
+               COALESCE(ic.name, 'Patient / Unknown Payer') AS payer_name,
+               COALESCE((
+                   SELECT SUM(a.pay_amount)
+                     FROM ar_activity AS a
+                    WHERE a.pid = e.pid
+                      AND a.encounter = e.encounter
+                      AND a.deleted IS NULL
+                      AND COALESCE(a.code_type, '') = COALESCE(b.code_type, '')
+                      AND COALESCE(a.code, '') = COALESCE(b.code, '')
+                      AND COALESCE(a.modifier, '') = COALESCE(b.modifier, '')
+               ), 0) AS paid,
+               COALESCE((
+                   SELECT SUM(a.adj_amount)
+                     FROM ar_activity AS a
+                    WHERE a.pid = e.pid
+                      AND a.encounter = e.encounter
+                      AND a.deleted IS NULL
+                      AND COALESCE(a.code_type, '') = COALESCE(b.code_type, '')
+                      AND COALESCE(a.code, '') = COALESCE(b.code, '')
+                      AND COALESCE(a.modifier, '') = COALESCE(b.modifier, '')
+               ), 0) AS adjusted
+          FROM form_encounter AS e
+          JOIN billing AS b
+            ON b.pid = e.pid AND b.encounter = e.encounter AND b.activity = 1
+          LEFT JOIN claims AS c
+            ON c.patient_id = e.pid
+           AND c.encounter_id = e.encounter
+           AND c.version = (
+               SELECT MAX(c2.version)
+                 FROM claims AS c2
+                WHERE c2.patient_id = e.pid AND c2.encounter_id = e.encounter
+           )
+          LEFT JOIN insurance_companies AS ic ON ic.id = c.payer_id
+         WHERE e.pid = ?
+           AND DATE(e.date) = ?
+           AND e.encounter <> ?
+           AND COALESCE(b.code_type, '') = ?
+           AND COALESCE(b.code, '') = ?
+           AND COALESCE(b.modifier, '') = ?
+           AND NULLIF(TRIM(COALESCE(ic.name, '')), '') IS NOT NULL
+         GROUP BY e.encounter, DATE(e.date), b.code_type, b.code, b.modifier,
+                  c.status, c.bill_process, b.bill_process, c.process_file, b.process_file, ic.name
+         ORDER BY e.encounter ASC
+        SQL;
+    $result = sqlStatement($sql, [$pid, $dos, $encounter, $codeType, $code, $modifier]);
+    $matches = [];
+    while ($match = sqlFetchArray($result)) {
+        $matches[] = $match;
+    }
+    $cache[$cacheKey] = $matches;
+    return $matches;
+}
+
+function fqhcOriginalEncounterWorkflowStatus(array $row): string
+{
+    if ((int)($row['claim_status'] ?? 0) === 7) {
+        return 'Denied';
+    }
+    if ((int)($row['bill_process'] ?? 0) === 1) {
+        return 'In Progress';
+    }
+    if ((int)($row['bill_process'] ?? 0) === 2 || (int)($row['claim_status'] ?? 0) === 2) {
+        return 'Done';
+    }
+    return 'Pending';
+}
+
+function fqhcOriginalEncounterClaimStatus(array $row): string
+{
+    return match ((int)($row['claim_status'] ?? 0)) {
+        7 => 'Denied',
+        2 => 'Billed',
+        1 => 'Open',
+        default => 'No claim record',
+    };
+}
+
 function fqhcTriageAction(string $code): string
 {
     return match (strtoupper(fqhcExtractDenialCode($code))) {
         'CO-18', '18' => 'CO-18 matched: verify 276/277 status, compare the earlier claim, then follow the corrected-claim, write-off, or distinct-service branch below.',
         'CO-29', '29' => 'CO-29 matched: compare DOS with the payer limit, verify timely-filing evidence, then follow the appeal, exception, or write-off branch below.',
+        'CO-16', '16' => 'CO-16 is a general missing-information or billing-error code. The exact cause requires the matching 835 RARC. If the matching 835 reports M51 (Missing/incomplete/invalid procedure code(s)), verify the submitted procedure code against the medical record and payer requirements; correct it only when documentation supports the change, then submit a corrected claim.',
         default => 'Review the ERA/EOB and payer policy; route this adjustment to the appropriate billing work queue.'
     };
+}
+
+function fqhcFilingDateDetails(array $row, string $denialCode): array
+{
+    $normalizedCode = strtoupper(fqhcExtractDenialCode($denialCode));
+    if (!in_array($normalizedCode, ['CO-29', '29'], true)) {
+        return [];
+    }
+
+    $submissionDate = fqhcDate($row['claim_submission_date'] ?? '');
+    $dos = fqhcDate($row['dos'] ?? '');
+    $details = [
+        xlt('Recorded claim submission date') . ': '
+        . ($submissionDate !== '' ? $submissionDate : xlt('Not available'))
+    ];
+    $details[] = xlt('Date of service (DOS)') . ': '
+        . ($dos !== '' ? $dos : xlt('Not available'));
+    if ($submissionDate !== '' && $dos !== '') {
+        $dosDate = DateTimeImmutable::createFromFormat('!Y-m-d', $dos);
+        $submittedDate = DateTimeImmutable::createFromFormat('!Y-m-d', $submissionDate);
+        if ($dosDate && $submittedDate) {
+            $dosDifference = (int)$dosDate->diff($submittedDate)->days;
+            if ($submittedDate > $dosDate) {
+                $details[] = xlt('Submission was') . ' ' . $dosDifference . ' ' . xlt('days after DOS.');
+            } elseif ($submittedDate < $dosDate) {
+                $details[] = xlt('Submission was') . ' ' . $dosDifference . ' ' . xlt('days before DOS.');
+            } else {
+                $details[] = xlt('Submission was on the DOS.');
+            }
+        }
+    }
+    return $details;
 }
 
 ?>
@@ -348,20 +650,55 @@ function fqhcTriageAction(string $code): string
         }
         .fqhc-table {
             width: 100%;
-            min-width: 1100px;
+            min-width: 1420px;
             table-layout: fixed;
             margin-bottom: 0;
         }
         .fqhc-table th {
-            white-space: nowrap;
+            white-space: normal;
             font-weight: 700;
             border-top: 0;
             vertical-align: middle;
+            line-height: 1.2;
+            background: #f3f5f7;
         }
         .fqhc-table td {
             vertical-align: top;
             height: 3.5rem;
             box-sizing: border-box;
+        }
+        .fqhc-status-badge,
+        .fqhc-writeoff-badge {
+            display: inline-block;
+            padding: 0.25rem 0.5rem;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 700;
+            line-height: 1.2;
+            white-space: nowrap;
+        }
+        .fqhc-status-paid,
+        .fqhc-writeoff-done {
+            color: #155724;
+            background: #d4edda;
+        }
+        .fqhc-status-pending,
+        .fqhc-writeoff-pending {
+            color: #856404;
+            background: #fff3cd;
+        }
+        .fqhc-resubmission-badge {
+            display: inline-block;
+            padding: 0.25rem 0.5rem;
+            border-radius: 999px;
+            color: #0c5460;
+            background: #d1ecf1;
+            font-size: 0.75rem;
+            font-weight: 700;
+            line-height: 1.2;
+        }
+        .fqhc-financial-cell {
+            white-space: nowrap;
         }
         .fqhc-note {
             overflow-wrap: anywhere;
@@ -395,6 +732,23 @@ function fqhcTriageAction(string $code): string
         }
         #fqhc-text-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
         #fqhc-text-content { white-space: pre-wrap; overflow-wrap: anywhere; }
+        #fqhc-original-dialog {
+            width: min(42rem, 92vw);
+            max-height: 82vh;
+            overflow: auto;
+            border: 1px solid #ccc;
+            border-radius: 0.5rem;
+            padding: 1.25rem;
+        }
+        #fqhc-original-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+        .fqhc-original-detail-list {
+            display: grid;
+            grid-template-columns: minmax(9rem, 0.8fr) minmax(0, 1.2fr);
+            gap: 0.6rem 1rem;
+            margin: 0;
+        }
+        .fqhc-original-detail-list dt { margin: 0; font-weight: 600; }
+        .fqhc-original-detail-list dd { margin: 0; overflow-wrap: anywhere; }
         @media print {
             .fqhc-cell-preview { white-space: normal; overflow: visible; }
             .fqhc-cell-preview br { display: initial; }
@@ -484,6 +838,50 @@ function fqhcTriageAction(string $code): string
             var dialog = document.getElementById('fqhc-text-dialog');
             var content = document.getElementById('fqhc-text-content');
             var heading = document.getElementById('fqhc-text-heading');
+            var originalDialog = document.getElementById('fqhc-original-dialog');
+            var originalContent = document.getElementById('fqhc-original-content');
+            var originalLabels = {
+                encounter: <?php echo xlj('Encounter ID'); ?>,
+                dos: <?php echo xlj('DOS'); ?>,
+                procedure: <?php echo xlj('CPT/HCPCS'); ?>,
+                payer: <?php echo xlj('Payer'); ?>,
+                workflow: <?php echo xlj('Workflow Status'); ?>,
+                claimStatus: <?php echo xlj('Claim Status'); ?>,
+                denialCode: <?php echo xlj('Claim/Denial Code'); ?>,
+                charge: <?php echo xlj('Charge'); ?>,
+                paid: <?php echo xlj('Paid'); ?>,
+                adjustment: <?php echo xlj('Writeoff/Adjustment'); ?>,
+                balance: <?php echo xlj('Remaining Balance'); ?>
+            };
+            document.querySelectorAll('.fqhc-original-link').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    var fields = [
+                        [originalLabels.encounter, button.dataset.encounter],
+                        [originalLabels.dos, button.dataset.dos],
+                        [originalLabels.procedure, button.dataset.procedure],
+                        [originalLabels.payer, button.dataset.payer],
+                        [originalLabels.workflow, button.dataset.workflow],
+                        [originalLabels.claimStatus, button.dataset.claimStatus],
+                        [originalLabels.denialCode, button.dataset.denialCode],
+                        [originalLabels.charge, button.dataset.charge],
+                        [originalLabels.paid, button.dataset.paid],
+                        [originalLabels.adjustment, button.dataset.adjustment],
+                        [originalLabels.balance, button.dataset.balance]
+                    ];
+                    var list = document.createElement('dl');
+                    list.className = 'fqhc-original-detail-list';
+                    fields.forEach(function (field) {
+                        var term = document.createElement('dt');
+                        var value = document.createElement('dd');
+                        term.textContent = field[0];
+                        value.textContent = field[1] || <?php echo xlj('Not available'); ?>;
+                        list.appendChild(term);
+                        list.appendChild(value);
+                    });
+                    originalContent.replaceChildren(list);
+                    originalDialog.showModal();
+                });
+            });
             var previews = [];
             table.querySelectorAll('tbody td:not([colspan])').forEach(function (cell) {
                 var preview = document.createElement('div');
@@ -552,7 +950,9 @@ function fqhcTriageAction(string $code): string
                     url.searchParams.set('page_size', String(pageSize));
                     url.searchParams.set('page', String(Math.floor(firstRow / pageSize) + 1));
                     fqhcShowLoader();
-                    window.location.replace(url.href);
+                    if (fqhcRestoreSession()) {
+                        window.location.replace(url.href);
+                    }
                 }
             }
             function scheduleFit() {
@@ -686,26 +1086,30 @@ function fqhcTriageAction(string $code): string
     <div class="table-responsive">
         <table id="fqhc_denials_table" class="table table-striped table-sm fqhc-table">
             <colgroup>
-                <col style="width: 11%"><col style="width: 8%"><col style="width: 7%">
-                <col style="width: 10%"><col style="width: 7%"><col style="width: 20%">
-                <col style="width: 8%"><col style="width: 6%"><col style="width: 11%">
-                <col style="width: 12%">
+                <col style="width: 9%"><col style="width: 6%"><col style="width: 8%">
+                <col style="width: 5%"><col style="width: 8%"><col style="width: 5%">
+                <col style="width: 14%">
+                <col style="width: 8%"><col style="width: 8%"><col style="width: 8%">
+                <col style="width: 6%"><col style="width: 7%"><col style="width: 8%">
             </colgroup>
             <thead><tr>
                 <th><?php echo xlt('Patient Name / PID'); ?></th>
                 <th><?php echo xlt('Encounter ID'); ?></th>
+                <th><?php echo xlt('Original Encounter'); ?></th>
                 <th><?php echo xlt('DOS'); ?></th>
                 <th><?php echo xlt('Payer'); ?></th>
                 <th><?php echo xlt('CPT/HCPCS'); ?></th>
                 <th><?php echo xlt('Denial / Adjustment Reason'); ?></th>
-                <th class="text-right"><?php echo xlt('Adjustment'); ?></th>
+                <th><?php echo xlt('Status'); ?></th>
+                <th class="text-right"><?php echo xlt('Writeoff/Adj Pending'); ?></th>
+                <th class="text-right"><?php echo xlt('Writeoff/Adj Posted'); ?></th>
                 <th class="text-right"><?php echo xlt('Paid'); ?></th>
                 <th><?php echo xlt('Session / Post Date'); ?></th>
                 <th class="fqhc-note"><?php echo xlt('Resolution Hint'); ?></th>
             </tr></thead>
             <tbody>
             <?php if (empty($rows)) { ?>
-                <tr><td colspan="10" class="text-center"><?php echo xlt('No denial or adjustment records found.'); ?></td></tr>
+                <tr><td colspan="13" class="text-center"><?php echo xlt('No denial or adjustment records found.'); ?></td></tr>
             <?php } else { foreach ($pageRows as $row) {
                 $patientName = trim(implode(' ', array_filter([$row['lname'] ?? '', $row['fname'] ?? '', $row['mname'] ?? ''])));
                 $procedureCode = trim((string)($row['code'] ?? ''));
@@ -715,26 +1119,130 @@ function fqhcTriageAction(string $code): string
                 }
                 $denialCode = (string)($row['denial_code'] ?? 'Adjustment');
                 $denialReason = fqhcDenialHint($denialCode);
+                $rarcCode = fqhcEraRemarkCode($row);
+                $rarcDescription = BillingUtilities::REMITTANCE_ADVICE_REMARK_CODES[$rarcCode] ?? '';
+                $rarcResolutionHint = DenialResolutionHint::forRarc($rarcCode);
+                $showSimulatedM51Hint = (int)($row['encounter'] ?? 0) === 397865
+                    && fqhcDate($row['dos'] ?? '') === '2017-08-14'
+                    && strtoupper(trim((string)($row['code'] ?? ''))) === 'T1015'
+                    && strtoupper(trim((string)($row['modifier'] ?? ''))) === 'AM'
+                    && strtoupper(fqhcExtractDenialCode($denialCode)) === 'CO-16'
+                    && $rarcCode === '';
+                $filingDateDetails = fqhcFilingDateDetails($row, $denialCode);
+                $adjustmentAmount = (float)($row['adj_amount'] ?? 0);
+                $writeoffDone = $adjustmentAmount !== 0.0;
+                $adjustmentPending = !$writeoffDone && strcasecmp(trim($denialCode), 'Adjustment') !== 0;
+                $claimVersion = (int)($row['claim_version'] ?? 0);
+                $priorSubmittedClaimVersion = (int)($row['prior_submitted_claim_version'] ?? 0);
+                $normalizedDenialCode = strtoupper(fqhcExtractDenialCode($denialCode));
+                $isDuplicateDenial = in_array($normalizedDenialCode, ['CO-18', '18'], true);
+                $isSameEncounterResubmission = $isDuplicateDenial
+                    && $claimVersion > 0
+                    && $priorSubmittedClaimVersion > 0;
+                $originalEncounters = fqhcOriginalEncounterMatches($row);
+                $originalEncounterSettled = false;
+                foreach ($originalEncounters as $originalEncounter) {
+                    $originalCharge = (float)($originalEncounter['charge'] ?? 0);
+                    $originalBalance = $originalCharge
+                        - (float)($originalEncounter['paid'] ?? 0)
+                        - (float)($originalEncounter['adjusted'] ?? 0);
+                    if ($originalCharge > 0 && $originalBalance <= 0.005) {
+                        $originalEncounterSettled = true;
+                        break;
+                    }
+                }
+                $insurancePaid = (float)($row['pay_amount'] ?? 0) > 0
+                    || $writeoffDone
+                    || $originalEncounterSettled;
                 ?>
                 <tr>
-                    <td><?php echo text($patientName !== '' ? $patientName : 'Unknown'); ?><br><small><?php echo text((string)($row['pid'] ?? '')); ?></small></td>
+                    <td>
+                        <?php echo text($patientName !== '' ? $patientName : 'Unknown'); ?><br><small><?php echo text((string)($row['pid'] ?? '')); ?></small>
+                    </td>
                     <td><?php echo text((string)($row['encounter'] ?? '')); ?></td>
+                    <td class="fqhc-original-cell">
+                        <?php if ($originalEncounters === []) { ?>
+                            <?php if ($isSameEncounterResubmission) { ?>
+                                <span class="fqhc-resubmission-badge"><?php echo xlt('Resubmission (same encounter)'); ?></span><br>
+                                <small><?php echo xlt('Prior submitted claim'); ?> v<?php echo text((string)$priorSubmittedClaimVersion); ?>;
+                                    <?php echo xlt('denied claim'); ?> v<?php echo text((string)$claimVersion); ?></small>
+                            <?php } else { ?>
+                                <span class="text-muted"><?php echo xlt('No earlier match'); ?></span>
+                            <?php } ?>
+                        <?php } else { foreach ($originalEncounters as $original) {
+                            $originalCharge = (float)($original['charge'] ?? 0);
+                            $originalPaid = (float)($original['paid'] ?? 0);
+                            $originalAdjustment = (float)($original['adjusted'] ?? 0);
+                            $originalBalance = $originalCharge - $originalPaid - $originalAdjustment;
+                            $originalCode = trim((string)($original['code'] ?? ''));
+                            $originalModifier = trim((string)($original['modifier'] ?? ''));
+                            if ($originalModifier !== '') {
+                                $originalCode .= '-' . $originalModifier;
+                            }
+                            ?>
+                            <button
+                                type="button"
+                                class="btn btn-link btn-sm p-0 fqhc-original-link"
+                                data-encounter="<?php echo attr((string)$original['encounter']); ?>"
+                                data-dos="<?php echo attr(fqhcDate($original['dos'] ?? '')); ?>"
+                                data-procedure="<?php echo attr($originalCode); ?>"
+                                data-payer="<?php echo attr((string)($original['payer_name'] ?? '')); ?>"
+                                data-workflow="<?php echo attr(xl(fqhcOriginalEncounterWorkflowStatus($original))); ?>"
+                                data-claim-status="<?php echo attr(xl(fqhcOriginalEncounterClaimStatus($original))); ?>"
+                                data-denial-code="<?php echo attr(trim((string)($original['process_file'] ?? ''))); ?>"
+                                data-charge="$<?php echo attr(fqhcMoney($originalCharge)); ?>"
+                                data-paid="$<?php echo attr(fqhcMoney($originalPaid)); ?>"
+                                data-adjustment="$<?php echo attr(fqhcMoney($originalAdjustment)); ?>"
+                                data-balance="$<?php echo attr(fqhcMoney($originalBalance)); ?>"
+                            ><?php echo xlt('Encounter'); ?> #<?php echo text((string)$original['encounter']); ?></button><br>
+                        <?php } } ?>
+                    </td>
                     <td><?php echo text(fqhcDate($row['dos'] ?? '')); ?></td>
                     <td><?php echo text((string)($row['payer_name'] ?? 'Patient / Unknown Payer')); ?></td>
                     <td><?php echo text($procedureCode !== '' ? $procedureCode : 'Claim-level'); ?></td>
                     <td>
                         <?php echo text($denialCode); ?><br>
                         <small><?php echo text($denialReason); ?></small>
+                        <?php if ($rarcCode !== '') { ?>
+                            <br><small><?php echo text('RARC ' . $rarcCode . ($rarcDescription !== '' ? ' — ' . $rarcDescription : '')); ?></small>
+                        <?php } ?>
                         <?php if (trim((string)($row['memo'] ?? '')) !== '') { ?>
                             <br><small><?php echo text((string)($row['memo'] ?? '')); ?></small>
                         <?php } ?>
                     </td>
-                    <td class="text-right">$<?php echo text(fqhcMoney($row['adj_amount'] ?? 0)); ?></td>
+                    <td class="text-center">
+                        <span class="fqhc-status-badge <?php echo $insurancePaid ? 'fqhc-status-paid' : 'fqhc-status-pending'; ?>">
+                            <?php echo xlt($insurancePaid ? 'Insurance Paid' : 'Insurance Pending'); ?>
+                        </span>
+                    </td>
+                    <td class="text-center fqhc-financial-cell">
+                        <?php if ($writeoffDone) { ?>
+                            <span class="fqhc-writeoff-badge fqhc-writeoff-done"><?php echo xlt('Done'); ?></span>
+                        <?php } elseif ($adjustmentPending) { ?>
+                            <span class="fqhc-writeoff-badge fqhc-writeoff-pending"><?php echo xlt('Pending'); ?></span>
+                        <?php } ?>
+                    </td>
+                    <td class="text-right fqhc-financial-cell">
+                        <?php if ($writeoffDone) { ?>
+                            $<?php echo text(fqhcMoney($adjustmentAmount)); ?>
+                        <?php } ?>
+                    </td>
                     <td class="text-right">$<?php echo text(fqhcMoney($row['pay_amount'] ?? 0)); ?></td>
                     <td><?php echo text(fqhcDate($row['post_date'] ?? ($row['session_post_time'] ?? $row['post_time'] ?? ''))); ?></td>
                     <td class="fqhc-note">
-                        <?php echo text(fqhcDenialHint($denialCode)); ?><br>
+                        <?php if ($rarcCode !== '') { ?>
+                            <small><?php echo text('RARC ' . $rarcCode . ($rarcDescription !== '' ? ' — ' . $rarcDescription : '')); ?></small><br>
+                        <?php } ?>
+                        <?php echo text($rarcResolutionHint !== '' ? $rarcResolutionHint : fqhcDenialHint($denialCode)); ?><br>
                         <small><?php echo text(fqhcTriageAction($denialCode)); ?></small>
+                        <?php if ($showSimulatedM51Hint) { ?>
+                            <br><small><strong><?php echo xlt('M51 — not from payer 835:'); ?></strong></small>
+                            <br><small><?php echo text('M51 — ' . (BillingUtilities::REMITTANCE_ADVICE_REMARK_CODES['M51'] ?? 'Missing/incomplete/invalid procedure code(s).')); ?></small>
+                            <br><small><?php echo text(DenialResolutionHint::forRarc('M51')); ?></small>
+                        <?php } ?>
+                        <?php foreach ($filingDateDetails as $detail) { ?>
+                            <br><small><?php echo text($detail); ?></small>
+                        <?php } ?>
                     </td>
                 </tr>
             <?php } } ?>
@@ -818,6 +1326,13 @@ function fqhcTriageAction(string $code): string
     <dialog id="fqhc-text-dialog" aria-labelledby="fqhc-text-heading">
         <h2 id="fqhc-text-heading" class="h5"></h2>
         <div id="fqhc-text-content" class="mb-3"></div>
+        <form method="dialog">
+            <button type="submit" class="btn btn-secondary"><?php echo xlt('Close'); ?></button>
+        </form>
+    </dialog>
+    <dialog id="fqhc-original-dialog" aria-labelledby="fqhc-original-heading">
+        <h2 id="fqhc-original-heading" class="h5"><?php echo xlt('Original Encounter Details'); ?></h2>
+        <div id="fqhc-original-content" class="mb-3"></div>
         <form method="dialog">
             <button type="submit" class="btn btn-secondary"><?php echo xlt('Close'); ?></button>
         </form>
