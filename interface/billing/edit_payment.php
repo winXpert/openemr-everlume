@@ -49,6 +49,12 @@ if (!AclMain::aclCheckCore('acct', 'bill', '', 'write') && !AclMain::aclCheckCor
 }
 
 $screen = 'edit_payment';
+$isPaymentProofView = ($_GET['proof_view'] ?? '') === '1';
+if ($isPaymentProofView && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    http_response_code(405);
+    echo text(xlt('Payment proof is read-only.'));
+    exit;
+}
 
 $recorder = new Recorder();
 
@@ -74,7 +80,7 @@ if (isset($_POST["mode"])) {
             "deleted = NOW()",
             "session_id = '" . add_escape_custom($payment_id) . "' AND " .
             "pid = '" . add_escape_custom($PId) . "' AND " .
-            "deleted IS NULL AND " .
+            "(deleted IS NULL OR deleted = 0) AND " .
             "encounter = '" . add_escape_custom($Encounter) . "' AND " .
             "code_type = '" . add_escape_custom($Codetype) . "' AND " .
             "code = '" . add_escape_custom($Code) . "' AND " .
@@ -186,7 +192,7 @@ if ($saveError === null && isset($_POST["mode"])) {
         //==================================================================
         for ($CountRow = 1; $CountRow <= $CountIndexAbove; $CountRow++) {
             if (isset($_POST["HiddenEncounter$CountRow"])) {
-                $where1 = "WHERE deleted IS NULL AND session_id = '" . add_escape_custom($payment_id) .
+                $where1 = "WHERE (deleted IS NULL OR deleted = 0) AND session_id = '" . add_escape_custom($payment_id) .
                     "' AND pid ='" . trim(formData("HiddenPId$CountRow")) .
                     "' AND encounter = '" . trim(formData("HiddenEncounter$CountRow")) .
                     "' AND code_type = '" . trim(formData("HiddenCodetype$CountRow")) .
@@ -381,11 +387,140 @@ if ($saveError === null && isset($_POST["mode"])) {
 //Search Code
 //===============================================================================
 $payment_id = !empty($payment_id) ? (int) $payment_id : (int) $_REQUEST['payment_id'];
+
+function paymentProofDenialKey(int $pid, int $encounter, int $payerType, string $code, string $modifier): string
+{
+    return implode('|', [
+        $pid,
+        $encounter,
+        $payerType,
+        strtoupper(trim($code)),
+        strtoupper(trim($modifier)),
+    ]);
+}
+
+function paymentProofDenialEntries(string $processFile): array
+{
+    $entries = [];
+    foreach (explode(',', $processFile) as $entry) {
+        if (preg_match('/^([^_]+)_([^_]*)_(CO|PR)_(\d{1,3})$/i', trim($entry), $matches)) {
+            $entries[] = [
+                'code' => strtoupper($matches[1]),
+                'modifier' => strtoupper($matches[2]),
+                'denial_code' => strtoupper($matches[3]) . '-' . $matches[4],
+            ];
+        }
+    }
+
+    return $entries;
+}
+
+$paymentProofDenials = [];
+if ($isPaymentProofView) {
+    $claimDenialRows = sqlStatement(
+        "SELECT DISTINCT c.patient_id AS pid, c.encounter_id AS encounter, " .
+        "COALESCE(c.payer_type, 0) AS payer_type, c.version, " .
+        "c.process_file AS claim_process_file, b.process_file AS billing_process_file " .
+        "FROM ar_activity AS pa " .
+        "JOIN billing AS b ON b.pid = pa.pid AND b.encounter = pa.encounter AND b.activity = 1 " .
+        "AND (COALESCE(pa.code_type, '') = '' OR b.code_type = pa.code_type) " .
+        "AND COALESCE(b.code, '') = COALESCE(pa.code, '') " .
+        "AND COALESCE(b.modifier, '') = COALESCE(pa.modifier, '') " .
+        "JOIN claims AS c ON c.patient_id = pa.pid AND c.encounter_id = pa.encounter " .
+        "AND COALESCE(c.payer_type, 0) = COALESCE(pa.payer_type, 0) " .
+        "WHERE pa.session_id = ? AND (pa.deleted IS NULL OR pa.deleted = 0) " .
+        "AND (c.status = 7 OR b.bill_process = 7) " .
+        "ORDER BY c.patient_id, c.encounter_id, c.payer_type, c.version DESC",
+        [$payment_id]
+    );
+    while ($claimDenialRow = sqlFetchArray($claimDenialRows)) {
+        $claimVersion = (int)$claimDenialRow['version'];
+        foreach (['claim_process_file', 'billing_process_file'] as $processFileField) {
+            foreach (paymentProofDenialEntries((string)($claimDenialRow[$processFileField] ?? '')) as $denialEntry) {
+                $denialKey = paymentProofDenialKey(
+                    (int)$claimDenialRow['pid'],
+                    (int)$claimDenialRow['encounter'],
+                    (int)$claimDenialRow['payer_type'],
+                    $denialEntry['code'],
+                    $denialEntry['modifier']
+                );
+                if (!isset($paymentProofDenials[$denialKey]) || $claimVersion > $paymentProofDenials[$denialKey]['version']) {
+                    $paymentProofDenials[$denialKey] = [
+                        'version' => $claimVersion,
+                        'codes' => [],
+                    ];
+                }
+                if ($claimVersion === $paymentProofDenials[$denialKey]['version']) {
+                    $paymentProofDenials[$denialKey]['codes'][$denialEntry['denial_code']] = $denialEntry['denial_code'];
+                }
+            }
+        }
+    }
+}
+
+$paymentProofContext = null;
+$focusPatientId = filter_input(INPUT_GET, 'focus_pid', FILTER_VALIDATE_INT);
+$focusEncounter = filter_input(INPUT_GET, 'focus_encounter', FILTER_VALIDATE_INT);
+$focusPayerType = filter_input(INPUT_GET, 'focus_payer_type', FILTER_VALIDATE_INT);
+$focusPayerType = $focusPayerType === false || $focusPayerType === null ? 0 : $focusPayerType;
+$focusCodeType = trim((string)($_GET['focus_code_type'] ?? ''));
+$focusCode = trim((string)($_GET['focus_code'] ?? ''));
+$focusModifier = trim((string)($_GET['focus_modifier'] ?? ''));
+if ($focusPatientId > 0 && $focusEncounter > 0) {
+    $focusEncounterAllocation = sqlQuery(
+        "SELECT SUM(pay_amount) AS encounter_payment, COUNT(*) AS line_count " .
+        "FROM ar_activity WHERE session_id = ? AND pid = ? AND encounter = ? " .
+        "AND COALESCE(payer_type, 0) = ? " .
+        "AND (deleted IS NULL OR deleted = 0)",
+        [$payment_id, $focusPatientId, $focusEncounter, $focusPayerType]
+    );
+    if ((int)($focusEncounterAllocation['line_count'] ?? 0) > 0) {
+        $focusServiceAllocation = null;
+        if ($focusCode !== '') {
+            $focusServiceAllocation = sqlQuery(
+                "SELECT SUM(pay_amount) AS service_payment, COUNT(*) AS line_count FROM ar_activity " .
+                "WHERE session_id = ? AND pid = ? AND encounter = ? AND COALESCE(payer_type, 0) = ? " .
+                "AND COALESCE(code_type, '') = ? AND COALESCE(code, '') = ? AND COALESCE(modifier, '') = ? " .
+                "AND (deleted IS NULL OR deleted = 0)",
+                [$payment_id, $focusPatientId, $focusEncounter, $focusPayerType, $focusCodeType, $focusCode, $focusModifier]
+            );
+        }
+        if ($focusServiceAllocation === null || (int)($focusServiceAllocation['line_count'] ?? 0) > 0) {
+            $paymentProofContext = [
+                'pid' => $focusPatientId,
+                'encounter' => $focusEncounter,
+                'payer_type' => $focusPayerType,
+                'code_type' => $focusCodeType,
+                'code' => $focusCode,
+                'modifier' => $focusModifier,
+                'encounter_payment' => (float)($focusEncounterAllocation['encounter_payment'] ?? 0),
+                'service_payment' => $focusServiceAllocation === null
+                    ? null
+                    : (float)($focusServiceAllocation['service_payment'] ?? 0),
+            ];
+        }
+    }
+}
+$paymentProofDistributionFilter = '';
+$paymentProofDistributionBinds = [$payment_id];
+if ($isPaymentProofView && $focusPatientId > 0 && $focusEncounter > 0 && $focusCode !== '') {
+    $paymentProofDistributionFilter = " AND pid = ? AND encounter = ? AND COALESCE(payer_type, 0) = ? " .
+        "AND COALESCE(code_type, '') = ? AND COALESCE(code, '') = ? AND COALESCE(modifier, '') = ?";
+    array_push(
+        $paymentProofDistributionBinds,
+        $focusPatientId,
+        $focusEncounter,
+        $focusPayerType,
+        $focusCodeType,
+        $focusCode,
+        $focusModifier
+    );
+}
 $ResultSearchSub = sqlStatement(
     "SELECT DISTINCT encounter, code_type, code, modifier, pid " .
-    "FROM ar_activity WHERE deleted IS NULL AND session_id = ? " .
-    "ORDER BY pid, encounter, code, modifier",
-    [$payment_id]
+    "FROM ar_activity WHERE (deleted IS NULL OR deleted = 0) AND session_id = ? " .
+    $paymentProofDistributionFilter . " ORDER BY pid, encounter, code, modifier",
+    $paymentProofDistributionBinds
 );
 
 //==============================================================================
@@ -617,7 +752,7 @@ $ResultSearchSub = sqlStatement(
     </style>
     <?php Header::setupHeader(['datetime-picker', 'common']); ?>
 </head>
-<body class="body_top" onload="OnloadAction()">
+<body class="body_top" <?php echo $isPaymentProofView ? '' : 'onload="OnloadAction()"'; ?>>
     <div class="container-fluid">
         <?php if ($saveError !== null) { ?>
             <div class="alert alert-danger m-2" role="alert" id="payment-save-error">
@@ -658,14 +793,32 @@ $ResultSearchSub = sqlStatement(
         <?php
         $onclick = empty($payment_id) ? "top.restoreSession();return SavePayment();" : "return false;";
         ?>
-        <form class="form" name='new_payment' method='post' action="edit_payment.php" onsubmit='<?php echo $onclick; ?>'>
-            <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfUtils::collectCsrfToken(session: $session)); ?>" />
+        <?php if (!$isPaymentProofView) { ?>
+            <form class="form" name='new_payment' method='post' action="edit_payment.php" onsubmit='<?php echo $onclick; ?>'>
+                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfUtils::collectCsrfToken(session: $session)); ?>" />
+        <?php } ?>
             <?php
             if (!empty($payment_id)) { ?>
             <fieldset>
                 <?php
                 require_once("payment_master.inc.php");  //Check/cash details are entered here.
                 ?>
+                <?php if ($isPaymentProofView && $focusPatientId > 0 && $focusEncounter > 0 && $focusCode !== '' && $paymentProofContext === null) { ?>
+                    <div class="alert alert-warning mt-2" role="alert">
+                        <?php echo xlt('No matching payment allocation was found for this encounter and service.'); ?>
+                    </div>
+                <?php } ?>
+                <?php if ($paymentProofContext !== null) { ?>
+                    <div class="alert alert-info mt-2" role="status" id="payment-proof-context">
+                        <strong><?php echo xlt('Allocation for encounter'); ?> #<?php echo text((string)$paymentProofContext['encounter']); ?>:
+                            $<?php echo text(number_format($paymentProofContext['encounter_payment'], 2)); ?></strong>
+                        <?php if ($paymentProofContext['service_payment'] !== null) { ?>
+                            <br><?php echo xlt('For service'); ?> <?php echo text($paymentProofContext['code'] . ($paymentProofContext['modifier'] !== '' ? '-' . $paymentProofContext['modifier'] : '')); ?>:
+                            $<?php echo text(number_format($paymentProofContext['service_payment'], 2)); ?>
+                        <?php } ?>
+                        <br><small><?php echo xlt("Payment Amount is the full payment-session total and may cover multiple encounters; the amount above is this encounter's allocation."); ?></small>
+                    </div>
+                <?php } ?>
                 <?php }//End of if($payment_id*1>0) ?>
                 <?php
                 if (!empty($payment_id)) {//Distribution rows already in the database are displayed.
@@ -673,10 +826,12 @@ $ResultSearchSub = sqlStatement(
                     <?php //
                     $resCount = sqlStatement(
                         "SELECT DISTINCT encounter, code_type, code, modifier FROM ar_activity " .
-                        "WHERE deleted IS NULL AND session_id = ?",
-                        [$payment_id]
+                        "WHERE (deleted IS NULL OR deleted = 0) AND session_id = ? " .
+                        $paymentProofDistributionFilter,
+                        $paymentProofDistributionBinds
                     );
                     $TotalRows = sqlNumRows($resCount);
+                    $Table = '';
                     $CountPatient = 0;
                     $CountIndex = 0;
                     $CountIndexAbove = 0;
@@ -718,12 +873,12 @@ $ResultSearchSub = sqlStatement(
                              and billing.modifier ='" . add_escape_custom($ModifierMaster) . "'
                              ORDER BY form_encounter.`date`,form_encounter.encounter,billing.code,billing.modifier");
                             if (sqlNumRows($ResultSearch) > 0) {
-                                if ($CountPatient === 1) {
+                                if ($Table !== 'yes') {
                                     $Table = 'yes';
                                     ?>
                                     <br /><br />
                                     <div class="row" id="tableRow">
-                                    <legend><?php echo xlt("Distributed Edits") ?></legend>
+                                    <legend><?php echo xlt($isPaymentProofView && $paymentProofContext !== null ? 'Focused Allocation' : 'Distributed Edits') ?></legend>
                                     <div class="table-responsive-lg">
                                     <table class="table table-sm table-bordered table-light" id="TableDistributedEdit" >
                                     <thead class="bg-dark text-light">
@@ -734,6 +889,9 @@ $ResultSearchSub = sqlStatement(
                                         <th><?php echo xlt('Service Date'); ?></th>
                                         <th><?php echo xlt('Enc#'); ?></th>
                                         <th><?php echo xlt('Code'); ?></th>
+                                        <?php if ($isPaymentProofView) { ?>
+                                            <th><?php echo xlt('Claim / Denial Code'); ?></th>
+                                        <?php } ?>
                                         <th><?php echo xlt('Charge'); ?></th>
                                         <th><?php echo xlt('Copay'); ?></th>
                                         <th><?php echo xlt('Bal-Due'); ?></th>
@@ -762,12 +920,20 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayer = sqlStatement(
                                         "SELECT payer_type FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id = ? AND pid = ? AND encounter = ? " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id = ? AND pid = ? AND encounter = ? " .
                                         "AND code_type = ? AND code = ? AND modifier = ?",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
                                     );
                                     $rowPayer = sqlFetchArray($resPayer);
                                     $Ins = $rowPayer['payer_type'];
+                                    $claimDenialKey = paymentProofDenialKey(
+                                        (int)$PId,
+                                        (int)$Encounter,
+                                        (int)$Ins,
+                                        (string)$Code,
+                                        (string)$Modifier
+                                    );
+                                    $claimDenialInfo = $paymentProofDenials[$claimDenialKey] ?? null;
 
                                     //Always associating the copay to a particular charge.
                                     $BillingId = $RowSearch['id'];
@@ -786,7 +952,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyGot = sqlStatement(
                                             "SELECT sum(pay_amount) AS PatientPay FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? and encounter = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? and encounter = ? AND " .
                                             "payer_type = 0 AND account_code = 'PCP'",
                                             [$PId, $Encounter]
                                         ); //new fees screen copay gives account_code='PCP'
@@ -800,7 +966,7 @@ $ResultSearchSub = sqlStatement(
                                     if ($Ins == 0) {//Fetch all values
                                         $resMoneyGot = sqlStatement(
                                             "SELECT sum(pay_amount) as MoneyGot FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? and code_type = ? AND code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? and code_type = ? AND code = ? AND " .
                                             "modifier = ? AND encounter = ? AND " .
                                             "!(payer_type = 0 AND account_code = 'PCP')",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter]
@@ -811,7 +977,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyAdjusted = sqlStatement(
                                             "SELECT sum(adj_amount) AS MoneyAdjusted FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? and code_type = ? and code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? and code_type = ? and code = ? AND " .
                                             "modifier = ? AND encounter = ?",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter]
                                         );
@@ -827,7 +993,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyGot = sqlStatement(
                                             "SELECT sum(pay_amount) as MoneyGot FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? and code_type = ? AND code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? and code_type = ? AND code = ? AND " .
                                             "modifier = ? and encounter = ? AND " .
                                             "payer_type > 0 and payer_type <= ? and sequence_no <= ?",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter, $Ins, $Sequence]
@@ -837,7 +1003,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyAdjusted = sqlStatement(
                                             "SELECT sum(adj_amount) AS MoneyAdjusted FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? and code_type = ? and code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? and code_type = ? and code = ? AND " .
                                             "modifier = ? AND encounter = ? AND payer_type > 0 AND " .
                                             "payer_type <= ? and sequence_no <= ?",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter, $Ins, $Sequence]
@@ -850,7 +1016,7 @@ $ResultSearchSub = sqlStatement(
                                     if ($Ins == 0) {//Got just before Patient
                                         $resMoneyGot = sqlStatement(
                                             "SELECT sum(pay_amount) AS MoneyGot FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? AND code_type = ? AND code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? AND code_type = ? AND code = ? AND " .
                                             "modifier = ? AND encounter = ? and payer_type != 0",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter]
                                         );
@@ -859,7 +1025,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyAdjusted = sqlStatement(
                                             "SELECT sum(adj_amount) AS MoneyAdjusted FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? AND code_type = ? AND code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? AND code_type = ? AND code = ? AND " .
                                             "modifier = ? and encounter = ? and payer_type != 0",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter]
                                         );
@@ -870,7 +1036,7 @@ $ResultSearchSub = sqlStatement(
                                         // Handles cases where primary or other payers submit additional payments.
                                         $resSequence = sqlStatement(
                                             "SELECT sequence_no FROM ar_activity WHERE " .
-                                            "session_id = ? AND deleted IS NULL AND pid = ? AND encounter = ? " .
+                                            "session_id = ? AND (deleted IS NULL OR deleted = 0) AND pid = ? AND encounter = ? " .
                                             "order by sequence_no",
                                             [$payment_id, $PId, $Encounter]
                                         );
@@ -879,7 +1045,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyGot = sqlStatement(
                                             "SELECT sum(pay_amount) as MoneyGot FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? AND code_type = ? AND code = ? " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? AND code_type = ? AND code = ? " .
                                             "AND modifier = ? AND encounter = ? AND payer_type > 0 AND " .
                                             "payer_type <= ? AND sequence_no < ?",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter, $Ins, $Sequence]
@@ -889,7 +1055,7 @@ $ResultSearchSub = sqlStatement(
 
                                         $resMoneyAdjusted = sqlStatement(
                                             "SELECT sum(adj_amount) as MoneyAdjusted FROM ar_activity WHERE " .
-                                            "deleted IS NULL AND pid = ? and code_type = ? and code = ? AND " .
+                                            "(deleted IS NULL OR deleted = 0) AND pid = ? and code_type = ? and code = ? AND " .
                                             "modifier = ? AND encounter = ? AND payer_type <= ? AND sequence_no < ?",
                                             [$PId, $Codetype, $Code, $Modifier, $Encounter, $Ins, $Sequence]
                                         );
@@ -901,7 +1067,7 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayment = sqlStatement(
                                         "SELECT pay_amount FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id=? AND pid = ? AND encounter = ? AND " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id=? AND pid = ? AND encounter = ? AND " .
                                         "code_type = ? AND code = ? AND modifier = ? AND pay_amount > 0",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
                                     );
@@ -910,7 +1076,7 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayment = sqlStatement(
                                         "SELECT pay_amount FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id = ? AND pid = ? AND encounter = ? AND " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id = ? AND pid = ? AND encounter = ? AND " .
                                         "code_type = ? AND code = ? AND modifier = ? AND pay_amount < 0",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
                                     );
@@ -919,7 +1085,7 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayment = sqlStatement(
                                         "SELECT adj_amount FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id = ? AND pid = ? AND encounter = ? AND " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id = ? AND pid = ? AND encounter = ? AND " .
                                         "code_type = ? AND code = ? AND modifier = ? AND adj_amount != 0",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
                                     );
@@ -928,7 +1094,7 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayment = sqlStatement(
                                         "SELECT memo FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id = ? AND pid = ? AND encounter = ? AND " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id = ? AND pid = ? AND encounter = ? AND " .
                                         "code_type = ? AND code = ? AND modifier = ? AND " .
                                         "(memo LIKE 'Deductable%' OR memo LIKE 'Deductible%')",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
@@ -940,7 +1106,7 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayment = sqlStatement(
                                         "SELECT follow_up, follow_up_note FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id = ? AND pid = ? AND encounter = ? AND " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id = ? AND pid = ? AND encounter = ? AND " .
                                         "code_type = ? AND code = ? AND modifier = ? AND follow_up = 'y'",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
                                     );
@@ -950,7 +1116,7 @@ $ResultSearchSub = sqlStatement(
 
                                     $resPayment = sqlStatement(
                                         "SELECT reason_code FROM ar_activity WHERE " .
-                                        "deleted IS NULL AND session_id = ? AND pid = ? AND encounter = ? AND " .
+                                        "(deleted IS NULL OR deleted = 0) AND session_id = ? AND pid = ? AND encounter = ? AND " .
                                         "code_type = ? AND code = ? AND modifier = ?",
                                         [$payment_id, $PId, $Encounter, $Codetype, $Code, $Modifier]
                                     );
@@ -975,59 +1141,116 @@ $ResultSearchSub = sqlStatement(
                                     $allowedtot += floatval($AllowedDB);
                                     ?>
 
-                                <tr class="border-dark" bgcolor='<?php echo attr($bgcolor); ?>' class="text" id="trCharges<?php echo attr($CountIndex); ?>">
+                                <?php
+                                $isPaymentProofFocusedRow = $paymentProofContext !== null
+                                    && (int)$PId === $paymentProofContext['pid']
+                                    && (int)$Encounter === $paymentProofContext['encounter']
+                                    && $Code === $paymentProofContext['code']
+                                    && $Modifier === $paymentProofContext['modifier'];
+                                ?>
+                                <tr class="border-dark text<?php echo $isPaymentProofFocusedRow ? ' table-warning payment-proof-focused' : ''; ?>" bgcolor='<?php echo attr($bgcolor); ?>' id="trCharges<?php echo attr($CountIndex); ?>">
                                     <td align="left">
-                                        <a href="#" onclick="javascript:return DeletePaymentDistribution(<?php echo attr_js($payment_id . '_' . $PId . '_' . $Encounter . '_' . $Code . '_' . $Modifier . '_' . $Codetype); ?>);"><img border="0" src="../pic/Delete.gif"></a>
+                                        <?php if (!$isPaymentProofView) { ?>
+                                            <a href="#" onclick="javascript:return DeletePaymentDistribution(<?php echo attr_js($payment_id . '_' . $PId . '_' . $Encounter . '_' . $Code . '_' . $Modifier . '_' . $Codetype); ?>);"><img border="0" src="../pic/Delete.gif"></a>
+                                        <?php } ?>
                                     </td>
                                     <td align="left">
-                                        <?php echo text($NameDB); ?><input name="HiddenPId<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($PId); ?>" />
+                                        <?php echo text($NameDB); ?><?php if (!$isPaymentProofView) { ?><input name="HiddenPId<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($PId); ?>" /><?php } ?>
                                     </td>
                                     <td align="left">
-                                        <input id="HiddenIns<?php echo attr($CountIndex); ?>" name="HiddenIns<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Ins); ?>" /><?php echo generate_select_list("payment_ins$CountIndex", "payment_ins", "$Ins", "Insurance/Patient", '', 'w-100', 'ActionOnInsPat("' . $CountIndex . '")'); ?>
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(getListItemTitle('payment_ins', (string)$Ins));
+                                        } else { ?>
+                                            <input id="HiddenIns<?php echo attr($CountIndex); ?>" name="HiddenIns<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Ins); ?>" /><?php echo generate_select_list("payment_ins$CountIndex", "payment_ins", "$Ins", "Insurance/Patient", '', 'w-100', 'ActionOnInsPat("' . $CountIndex . '")'); ?>
+                                        <?php } ?>
                                     </td>
                                     <td>
                                         <?php echo text($ServiceDate); ?>
                                     </td>
                                     <td align="right">
-                                        <input name="HiddenEncounter<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Encounter); ?>" /><?php echo text($Encounter); ?>
+                                        <?php if (!$isPaymentProofView) { ?><input name="HiddenEncounter<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Encounter); ?>" /><?php } ?><?php echo text($Encounter); ?>
                                     </td>
                                     <td>
-                                        <input name="HiddenCodetype<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Codetype); ?>" />
-                                        <input name="HiddenCode<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Code); ?>" /><?php echo text($Codetype . "-" . $Code . $ModifierString); ?>
-                                        <input name="HiddenModifier<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Modifier); ?>" />
+                                        <?php if (!$isPaymentProofView) { ?>
+                                            <input name="HiddenCodetype<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Codetype); ?>" />
+                                            <input name="HiddenCode<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Code); ?>" />
+                                        <?php } ?>
+                                        <?php echo text($Codetype . "-" . $Code . $ModifierString); ?>
+                                        <?php if (!$isPaymentProofView) { ?><input name="HiddenModifier<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Modifier); ?>" /><?php } ?>
+                                    </td>
+                                    <?php if ($isPaymentProofView) { ?>
+                                        <td class="text-nowrap">
+                                            <?php if ($claimDenialInfo !== null) { ?>
+                                                <?php echo text('V' . $claimDenialInfo['version'] . ' - ' . implode(', ', array_values($claimDenialInfo['codes']))); ?>
+                                            <?php } else { ?>
+                                                <span class="text-muted"><?php echo xlt('Not available'); ?></span>
+                                            <?php } ?>
+                                        </td>
+                                    <?php } ?>
+                                    <td align="right">
+                                        <?php if (!$isPaymentProofView) { ?><input id="HiddenChargeAmount<?php echo attr($CountIndex); ?>" name="HiddenChargeAmount<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Fee); ?>" /><?php } ?><?php echo text($Fee); ?>
                                     </td>
                                     <td align="right">
-                                        <input id="HiddenChargeAmount<?php echo attr($CountIndex); ?>" name="HiddenChargeAmount<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Fee); ?>" /><?php echo text($Fee); ?>
-                                    </td>
-                                    <td align="right">
-                                        <input id="HiddenCopayAmount<?php echo attr($CountIndex); ?>" name="HiddenCopayAmount<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Copay); ?>"><?php echo text(number_format($Copay, 2)); ?>
+                                        <?php if (!$isPaymentProofView) { ?><input id="HiddenCopayAmount<?php echo attr($CountIndex); ?>" name="HiddenCopayAmount<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($Copay); ?>"><?php } ?><?php echo text(number_format($Copay, 2)); ?>
                                     </td>
                                     <td align="right" id="RemainderTd<?php echo attr($CountIndex); ?>"> <?php echo text(round($Remainder, 2)); ?> </td>
-                                    <input name="HiddenRemainderTd<?php echo attr($CountIndex); ?>" id="HiddenRemainderTd<?php echo attr($CountIndex); ?>" value="<?php echo attr(round($Remainder, 2)); ?>" type="hidden" />
+                                    <?php if (!$isPaymentProofView) { ?><input name="HiddenRemainderTd<?php echo attr($CountIndex); ?>" id="HiddenRemainderTd<?php echo attr($CountIndex); ?>" value="<?php echo attr(round($Remainder, 2)); ?>" type="hidden" /><?php } ?>
                                     <td>
-                                        <input autocomplete="off" id="Allowed<?php echo attr($CountIndex); ?>" name="Allowed<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Allowed','allowtotal');UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Payment','paymenttotal');UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'AdjAmount','AdjAmounttotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right input-sm w-100" type="text" value="<?php echo attr($AllowedDB); ?>" />
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(number_format((float)$AllowedDB, 2));
+                                        } else { ?>
+                                            <input autocomplete="off" id="Allowed<?php echo attr($CountIndex); ?>" name="Allowed<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Allowed','allowtotal');UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Payment','paymenttotal');UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'AdjAmount','AdjAmounttotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right input-sm w-100" type="text" value="<?php echo attr($AllowedDB); ?>" />
+                                        <?php } ?>
                                     </td>
 
                                     <td>
-                                        <input autocomplete="off" id="Payment<?php echo attr($CountIndex); ?>" name="Payment<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Payment','paymenttotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($PaymentDB); ?>" />
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(number_format((float)$PaymentDB, 2));
+                                        } else { ?>
+                                            <input autocomplete="off" id="Payment<?php echo attr($CountIndex); ?>" name="Payment<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Payment','paymenttotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($PaymentDB); ?>" />
+                                        <?php } ?>
                                     </td>
                                     <td>
-                                        <input autocomplete="off" id="AdjAmount<?php echo attr($CountIndex); ?>" name="AdjAmount<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'AdjAmount','AdjAmounttotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($AdjAmountDB); ?>" />
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(number_format((float)$AdjAmountDB, 2));
+                                        } else { ?>
+                                            <input autocomplete="off" id="AdjAmount<?php echo attr($CountIndex); ?>" name="AdjAmount<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'AdjAmount','AdjAmounttotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($AdjAmountDB); ?>" />
+                                        <?php } ?>
                                     </td>
                                     <td>
-                                        <input autocomplete="off" id="Deductible<?php echo attr($CountIndex); ?>" name="Deductible<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Deductible','deductibletotal');" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($DeductibleDB); ?>" />
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(number_format((float)$DeductibleDB, 2));
+                                        } else { ?>
+                                            <input autocomplete="off" id="Deductible<?php echo attr($CountIndex); ?>" name="Deductible<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Deductible','deductibletotal');" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($DeductibleDB); ?>" />
+                                        <?php } ?>
                                     </td>
                                     <td>
-                                        <input autocomplete="off" id="Takeback<?php echo attr($CountIndex); ?>" name="Takeback<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Takeback','takebacktotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($TakebackDB); ?>" />
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(number_format((float)$TakebackDB, 2));
+                                        } else { ?>
+                                            <input autocomplete="off" id="Takeback<?php echo attr($CountIndex); ?>" name="Takeback<?php echo attr($CountIndex); ?>" onchange="ValidateNumeric(this);ScreenAdjustment(this,<?php echo attr_js($CountIndex); ?>);UpdateTotalValues(1,<?php echo attr_js($TotalRows); ?>,'Takeback','takebacktotal');RestoreValues(<?php echo attr_js($CountIndex); ?>)" onkeydown="PreventIt(event)"  class="text-right  input-sm w-100" type="text" value="<?php echo attr($TakebackDB); ?>" />
+                                        <?php } ?>
                                     </td>
                                     <td align="left">
-                                        <input id="HiddenReasonCode<?php echo attr($CountIndex); ?>" name="HiddenReasonCode<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($ReasonCodeDB); ?>" /><?php echo generate_select_list("ReasonCode$CountIndex", "msp_remit_codes", "$ReasonCodeDB", "MSP", '', 'w-100'); ?>
+                                        <?php if ($isPaymentProofView) {
+                                            echo text(getListItemTitle('msp_remit_codes', $ReasonCodeDB));
+                                        } else { ?>
+                                            <input id="HiddenReasonCode<?php echo attr($CountIndex); ?>" name="HiddenReasonCode<?php echo attr($CountIndex); ?>" type="hidden" value="<?php echo attr($ReasonCodeDB); ?>" /><?php echo generate_select_list("ReasonCode$CountIndex", "msp_remit_codes", "$ReasonCodeDB", "MSP", '', 'w-100'); ?>
+                                        <?php } ?>
                                     </td>
                                     <td align="center">
-                                        <input id="FollowUp<?php echo attr($CountIndex); ?>" name="FollowUp<?php echo attr($CountIndex); ?>" onclick="ActionFollowUp(<?php echo attr_js($CountIndex); ?>)" type="checkbox" value="y" />
+                                        <?php if ($isPaymentProofView) {
+                                            echo text($FollowUpDB === 'y' ? xlt('Yes') : '');
+                                        } else { ?>
+                                            <input id="FollowUp<?php echo attr($CountIndex); ?>" name="FollowUp<?php echo attr($CountIndex); ?>" onclick="ActionFollowUp(<?php echo attr_js($CountIndex); ?>)" type="checkbox" value="y" />
+                                        <?php } ?>
                                     </td>
                                     <td>
-                                        <input id="FollowUpReason<?php echo attr($CountIndex); ?>" name="FollowUpReason<?php echo attr($CountIndex); ?>" onkeydown="PreventIt(event)" class=" input-sm w-100" type="text" value="<?php echo attr($FollowUpReasonDB); ?>" readonly>
+                                        <?php if ($isPaymentProofView) {
+                                            echo text($FollowUpReasonDB);
+                                        } else { ?>
+                                            <input id="FollowUpReason<?php echo attr($CountIndex); ?>" name="FollowUpReason<?php echo attr($CountIndex); ?>" onkeydown="PreventIt(event)" class=" input-sm w-100" type="text" value="<?php echo attr($FollowUpReasonDB); ?>" readonly>
+                                        <?php } ?>
                                     </td>
                                     </tr><?php
                                 }//End of while ($RowSearch = sqlFetchArray($ResultSearch))
@@ -1035,9 +1258,9 @@ $ResultSearchSub = sqlStatement(
                                 <?php
                             }//End of if(sqlNumRows($ResultSearch)>0)
                         } while ($RowSearchSub = sqlFetchArray($ResultSearchSub));
-                        if ($Table == 'yes') { ?>
+                        if ($Table === 'yes') { ?>
                             <tr>
-                                <td class="text-right text-dark" align="left" colspan="9"><b><?php echo (xlt("Totals") . ": ") ?></b></td>
+                                <td class="text-right text-dark" align="left" colspan="<?php echo attr($isPaymentProofView ? 10 : 9); ?>"><b><?php echo (xlt("Totals") . ": ") ?></b></td>
                                 <td class="bg-dark text-light" align="center" id="allowtotal"><?php echo text(number_format($allowedtot, 2)); ?></td>
                                 <td class="bg-dark text-light" align="center" id="paymenttotal"><?php echo text(number_format($paymenttot, 2)); ?></td>
                                 <td class="bg-dark text-light" align="center" id="AdjAmounttotal"><?php echo text(number_format($adjamttot, 2)); ?></td>
@@ -1045,8 +1268,10 @@ $ResultSearchSub = sqlStatement(
                                 <td class="bg-dark text-light" align="center" id="takebacktotal"><?php echo text(number_format($takebacktot, 2)); ?></td>
                                 <td align="center" colspan="2">&nbsp;</td>
                                 <td align="right">
-                                    <button type="button" class="btn btn-sm btn-secondary btn-refresh pull-right"
-                                        onclick="updateAllFormTotals(<?php echo attr_js($TotalRows); ?>);"><?php echo xlt("Recalculate"); ?></button>
+                                    <?php if (!$isPaymentProofView) { ?>
+                                        <button type="button" class="btn btn-sm btn-secondary btn-refresh pull-right"
+                                            onclick="updateAllFormTotals(<?php echo attr_js($TotalRows); ?>);"><?php echo xlt("Recalculate"); ?></button>
+                                    <?php } ?>
                                 </td>
                             </tr>
                             </table>
@@ -1057,40 +1282,46 @@ $ResultSearchSub = sqlStatement(
                         echo '<br/>';
                     }//End of if($RowSearchSub = sqlFetchArray($ResultSearchSub))
                     ?>
+                    <?php if ($Table === 'yes') { ?>
                     </div>
                     </div>
+                    <?php } ?>
+                    <?php if (!$isPaymentProofView) { ?>
                     <div>
                         <?php
                         require_once("payment_pat_sel.inc.php"); //Patient ajax section and listing of charges.
                         ?>
                     </div>
+                    <?php } ?>
                     <?php
                 }//End of if($payment_id*1>0)
                 ?>
                 <?php //can change position of buttons by creating a class 'position-override' and adding rule text-align:center or right as the case may be in individual stylesheets ?>
-                <div class="form-group clearfix">
-                    <div class="col-sm-12 text-left position-override">
-                        <div class="btn-group" role="group">
-                            <a class="btn btn-secondary btn-save" href="#" onclick="return ModifyPayments();"><span><?php echo xlt('Modify Payments'); ?></span></a>
-                            <a class="btn btn-secondary btn-save" href="#" onclick="return FinishPayments();"><span><?php echo xlt('Finish Payments'); ?></span></a>
+                <?php if (!$isPaymentProofView) { ?>
+                    <div class="form-group clearfix">
+                        <div class="col-sm-12 text-left position-override">
+                            <div class="btn-group" role="group">
+                                <a class="btn btn-secondary btn-save" href="#" onclick="return ModifyPayments();"><span><?php echo xlt('Modify Payments'); ?></span></a>
+                                <a class="btn btn-secondary btn-save" href="#" onclick="return FinishPayments();"><span><?php echo xlt('Finish Payments'); ?></span></a>
+                            </div>
                         </div>
                     </div>
-                </div>
-                <div class="row">
-                    <input type="hidden" name="hidden_patient_code" id="hidden_patient_code" value="<?php echo attr($hidden_patient_code ?? ''); ?>" />
-                    <input type='hidden' name='mode' id='mode' value='' />
-                    <input type='hidden' name='ajax_mode' id='ajax_mode' value='' />
-                    <input type="hidden" name="after_value" id="after_value" value="<?php echo attr($_POST["mode"] ?? ''); ?>" />
-                    <input type="hidden" name="payment_id" id="payment_id" value="<?php echo attr($payment_id); ?>" />
-                    <input type="hidden" name="hidden_type_code" id="hidden_type_code" value="<?php echo attr($TypeCode); ?>" />
-                    <input type='hidden' name='global_amount' id='global_amount' value='' />
-                    <input type='hidden' name='DeletePaymentDistributionId' id='DeletePaymentDistributionId' value='' />
-                    <input type="hidden" name="ActionStatus" id="ActionStatus" value="<?php echo attr($Message ?? ''); ?>" />
-                    <input type='hidden' name='CountIndexAbove' id='CountIndexAbove' value='<?php echo (int) attr($CountIndexAbove); ?>' />
-                    <input type='hidden' name='CountIndexBelow' id='CountIndexBelow' value='<?php echo (int) attr($CountIndexBelow); ?>' />
-                    <input type="hidden" name="ParentPage" id="ParentPage" value="<?php echo attr($_REQUEST['ParentPage'] ?? ''); ?>" />
-                </div>
-        </form>
+                    <div class="row">
+                        <input type="hidden" name="hidden_patient_code" id="hidden_patient_code" value="<?php echo attr($hidden_patient_code ?? ''); ?>" />
+                        <input type='hidden' name='mode' id='mode' value='' />
+                        <input type='hidden' name='ajax_mode' id='ajax_mode' value='' />
+                        <input type="hidden" name="after_value" id="after_value" value="<?php echo attr($_POST["mode"] ?? ''); ?>" />
+                        <input type="hidden" name="payment_id" id="payment_id" value="<?php echo attr($payment_id); ?>" />
+                        <input type="hidden" name="hidden_type_code" id="hidden_type_code" value="<?php echo attr($TypeCode); ?>" />
+                        <input type='hidden' name='global_amount' id='global_amount' value='' />
+                        <input type='hidden' name='DeletePaymentDistributionId' id='DeletePaymentDistributionId' value='' />
+                        <input type="hidden" name="ActionStatus" id="ActionStatus" value="<?php echo attr($Message ?? ''); ?>" />
+                        <input type='hidden' name='CountIndexAbove' id='CountIndexAbove' value='<?php echo (int) attr($CountIndexAbove); ?>' />
+                        <input type='hidden' name='CountIndexBelow' id='CountIndexBelow' value='<?php echo (int) attr($CountIndexBelow); ?>' />
+                        <input type="hidden" name="ParentPage" id="ParentPage" value="<?php echo attr($_REQUEST['ParentPage'] ?? ''); ?>" />
+                    </div>
+                </form>
+                <?php } ?>
     </div><!-- End of container div-->
     <script>
         function ResetForm() {//Resets form used in the 'Cancel Changes' button in the master screen.
@@ -1101,13 +1332,15 @@ $ResultSearchSub = sqlStatement(
             PayingEntityAction();//Paying Entity is made 'insurance' and Payment Category is 'Insurance Payment'
         }
 
-        $(function () {
-            if (document.getElementById("TableDistributePortion")) {
-                $("html").animate({scrollTop: $("#TableDistributePortion").offset().top}, 800);
-            } else if (document.getElementById("TableDistributedEdit")) {
-                $("html").animate({scrollTop: $("#TableDistributedEdit").offset().top}, 800);
-            }
-        });
+        <?php if (!$isPaymentProofView) { ?>
+            $(function () {
+                if (document.getElementById("TableDistributePortion")) {
+                    $("html").animate({scrollTop: $("#TableDistributePortion").offset().top}, 800);
+                } else if (document.getElementById("TableDistributedEdit")) {
+                    $("html").animate({scrollTop: $("#TableDistributedEdit").offset().top}, 800);
+                }
+            });
+        <?php } ?>
     </script>
 </body>
 </html>

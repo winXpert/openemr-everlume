@@ -81,7 +81,7 @@ if ($payment_id > 0) {
     $pay_total = $row['pay_total'];
     $global_amount = $row['global_amount'];
     $rs = sqlStatement(
-        "SELECT sum(pay_amount) sum_pay_amount FROM ar_activity WHERE session_id = ? AND deleted IS NULL",
+        "SELECT sum(pay_amount) sum_pay_amount FROM ar_activity WHERE session_id = ? AND (deleted IS NULL OR deleted = 0)",
         [$payment_id]
     );
     $row = sqlFetchArray($rs);
@@ -131,7 +131,74 @@ if ($payment_id > 0) {
 ?>
 <?php
 //================================================================================================
-if (($screen == 'new_payment' && $payment_id * 1 == 0) || ($screen == 'edit_payment' && $payment_id * 1 > 0)) {//New entry or edit in edit screen comes here.
+if ($isPaymentProofView) {
+    ?>
+    <div class="row h3">
+        <div class="col-12"><?php echo xlt('Payment Details (View Only)'); ?></div>
+    </div>
+    <div class="row">
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Date'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text(oeFormatShortDate($CheckDate)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Post To Date'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text(oeFormatShortDate($PostToDate)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Payment Method'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text(getListItemTitle('payment_method', $PaymentMethod)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Check Number'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text($CheckNumber); ?></div>
+        </div>
+    </div>
+    <div class="row">
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt($paymentProofContext !== null ? 'Payment Session Total' : 'Payment Amount'); ?>:</label>
+            <div class="form-control bg-light text-right"><?php echo text(number_format((float)$PayTotal, 2)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Paying Entity'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text(getListItemTitle('payment_type', $PaymentType)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Payment Category'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text(getListItemTitle('payment_adjustment_code', $AdjustmentCode)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Payor ID'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text($TypeCode); ?></div>
+        </div>
+    </div>
+    <div class="row">
+        <div class="forms col-md-6">
+            <label class="control-label"><?php echo xlt('Payment From'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text($div_after_save); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Deposit Date'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text(oeFormatShortDate($DepositDate)); ?></div>
+        </div>
+        <div class="forms col-md-3">
+            <label class="control-label"><?php echo xlt('Distributed to Global'); ?>:</label>
+            <div class="form-control bg-light text-right"><?php echo text(number_format((float)$global_amount, 2)); ?></div>
+        </div>
+    </div>
+    <div class="row">
+        <div class="forms col-md-8">
+            <label class="control-label"><?php echo xlt('Description'); ?>:</label>
+            <div class="form-control bg-light"><?php echo text($Description); ?></div>
+        </div>
+        <div class="forms col-md-4">
+            <label class="control-label"><?php echo xlt('Undistributed'); ?>:</label>
+            <div class="form-control bg-light text-right"><?php echo text(number_format((float)$UndistributedAmount, 2)); ?></div>
+        </div>
+    </div>
+    </fieldset>
+    <?php
+} elseif (($screen == 'new_payment' && $payment_id * 1 == 0) || ($screen == 'edit_payment' && $payment_id * 1 > 0)) {//New entry or edit in edit screen comes here.
     ?>
     <?php
     if (isset($_REQUEST['ParentPage']) && $_REQUEST['ParentPage'] == 'new_payment') {//This case comes when the Finish Payments is pressed from the New Payment screen.

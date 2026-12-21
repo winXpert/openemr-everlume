@@ -181,7 +181,7 @@ if (isset($_POST["mode"])) {
 
                                 $resMoneyGot = sqlStatement(
                                     "SELECT sum(pay_amount) as PatientPay FROM ar_activity where " .
-                                    "deleted IS NULL AND pid = ? and encounter = ? and payer_type = 0 and " .
+                                    "(deleted IS NULL OR deleted = 0) AND pid = ? and encounter = ? and payer_type = 0 and " .
                                     "account_code = 'PCP'",
                                     [$hidden_patient_code, $Encounter]
                                 );//new fees screen copay gives account_code='PCP'
@@ -193,7 +193,7 @@ if (isset($_POST["mode"])) {
                             //payer_type!=0, supports both mapped and unmapped code_type in ar_activity
                             $resMoneyGot = sqlStatement(
                                 "SELECT sum(pay_amount) as MoneyGot FROM ar_activity where " .
-                                "deleted IS NULL AND pid = ? and (code_type = ? or code_type = '') and " .
+                                "(deleted IS NULL OR deleted = 0) AND pid = ? and (code_type = ? or code_type = '') and " .
                                 "code = ? and modifier = ? and encounter = ? and ! (payer_type = 0 and " .
                                 "account_code = 'PCP')",
                                 [$hidden_patient_code, $Codetype, $Code, $Modifier, $Encounter]
@@ -203,7 +203,7 @@ if (isset($_POST["mode"])) {
                             //supports both mapped and unmapped code_type in ar_activity
                             $resMoneyAdjusted = sqlStatement(
                                 "SELECT sum(adj_amount) as MoneyAdjusted FROM ar_activity where " .
-                                "deleted IS NULL AND pid = ? and (code_type = ? or code_type = '') and " .
+                                "(deleted IS NULL OR deleted = 0) AND pid = ? and (code_type = ? or code_type = '') and " .
                                 "code = ? and modifier = ? and encounter = ?",
                                 [$hidden_patient_code, $Codetype, $Code, $Modifier, $Encounter]
                             );

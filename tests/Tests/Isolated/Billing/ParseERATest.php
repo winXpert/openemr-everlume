@@ -26,6 +26,180 @@ use PHPUnit\Framework\TestCase;
  */
 class ParseERATest extends TestCase
 {
+    public function testDenialReasonsAreProvidedForSupportedDenialCodes(): void
+    {
+        $this->assertSame(
+            ['Review CARC/RARC Codes', 'Correct Provider NPI', 'Correct Patient Identifier'],
+            DenialResolutionHint::reasonsForCode('CO-16')
+        );
+        $this->assertSame(
+            ['Duplicate', 'ReSubmission'],
+            DenialResolutionHint::reasonsForCode('CO-18')
+        );
+        $this->assertSame(
+            ['Verify COB Information'],
+            DenialResolutionHint::reasonsForCode('PR-22')
+        );
+        $this->assertSame(
+            ['Filing Limit Expired', 'Submit Timely Filing Appeal'],
+            DenialResolutionHint::reasonsForCode('CO-29')
+        );
+        $this->assertSame(
+            ['Verified Eligibility on DOS', 'Coverage Terminated'],
+            DenialResolutionHint::reasonsForCode('CO-27')
+        );
+        $this->assertSame([], DenialResolutionHint::reasonsForCode('CO-45'));
+    }
+
+    public function testResolutionActionsAreAvailableForSupportedDenialCodes(): void
+    {
+        $this->assertSame(['Appeal', 'Writeoff'], DenialResolutionHint::actionsForCode('CO-18'));
+        foreach (['CO-16', 'CO-22 / PR-22', 'CO-27', 'CO-29'] as $code) {
+            $this->assertSame(['Appeal', 'Writeoff'], DenialResolutionHint::actionsForCode($code));
+        }
+        $this->assertSame([], DenialResolutionHint::actionsForCode('CO-45'));
+    }
+
+    public function testCo29ResolutionActionFollowsWriteoffState(): void
+    {
+        $this->assertSame(
+            ['status' => 'Open', 'reason' => 'Filing Limit Expired', 'action' => 'Appeal'],
+            DenialResolutionHint::resolutionForRow('CO-29', false, false, false)
+        );
+        $this->assertSame(
+            ['status' => 'Closed', 'reason' => 'Filing Limit Expired', 'action' => 'Writeoff'],
+            DenialResolutionHint::resolutionForRow('CO-29', false, false, true)
+        );
+    }
+
+    public function testCo27DefaultReasonIsVerifiedEligibilityOnDos(): void
+    {
+        $this->assertSame(
+            [
+                'status' => 'Open',
+                'reason' => 'Verified Eligibility on DOS',
+                'action' => 'Appeal',
+            ],
+            DenialResolutionHint::resolutionForRow('CO-27', false, false, false)
+        );
+    }
+
+    public function testCo18ResolutionValuesFollowClaimState(): void
+    {
+        $this->assertSame(
+            ['status' => 'Closed', 'reason' => 'Duplicate', 'action' => 'Appeal'],
+            DenialResolutionHint::resolutionForRow('CO-18', false, true, true)
+        );
+        $this->assertSame(
+            ['status' => 'Open', 'reason' => 'Duplicate', 'action' => 'Writeoff'],
+            DenialResolutionHint::resolutionForRow('CO-18', false, true, false)
+        );
+        $this->assertSame(
+            ['status' => 'Closed', 'reason' => 'ReSubmission', 'action' => 'Appeal'],
+            DenialResolutionHint::resolutionForRow('CO-18', true, true, true)
+        );
+        $this->assertSame(
+            ['status' => 'Open', 'reason' => 'ReSubmission', 'action' => 'Writeoff'],
+            DenialResolutionHint::resolutionForRow('CO-18', true, true, false)
+        );
+        $this->assertSame(
+            ['status' => 'Open', 'reason' => 'ReSubmission', 'action' => 'Appeal'],
+            DenialResolutionHint::resolutionForRow('CO-18', true, false, false)
+        );
+        $this->assertSame(
+            ['status' => 'Open', 'reason' => 'Duplicate', 'action' => 'Appeal'],
+            DenialResolutionHint::resolutionForRow('18', false, false, false)
+        );
+    }
+
+    public function testSameEncounterResubmissionGetsSpecificHintOnlyForCo18(): void
+    {
+        $this->assertSame(
+            'Exact same encounter resubmission: verify the prior claim payer status (276/277) before taking action; do not submit again until its status is confirmed.',
+            DenialResolutionHint::sameEncounterResubmissionHint('CO-18', true)
+        );
+        $this->assertSame('', DenialResolutionHint::sameEncounterResubmissionHint('CO-18', false));
+        $this->assertSame('', DenialResolutionHint::sameEncounterResubmissionHint('CO-29', true));
+    }
+
+    public function testN382RarcSuggestsVerifyingThePatientIdentifier(): void
+    {
+        $this->assertSame(
+            'Valid N382 scenario: the claim was submitted with a missing, mistyped, incomplete, or payer-mismatched patient/member identifier. Confirm the identifier on the insurance card and the payer eligibility response for the date of service; if the 835 confirms N382, correct the claim identifier and submit a corrected claim or appeal as the payer directs. Do not change the patient chart identifier without supporting documentation.',
+            DenialResolutionHint::forRarc('n382')
+        );
+    }
+
+    public function testDenialStatusesUseSpecificListsOrGenericCoStatuses(): void
+    {
+        $this->assertSame(
+            [
+                'Open',
+                'Under Review',
+                'Appeal Submitted',
+                'Appeal Pending',
+                'Adjusted/Write-Off',
+                'Closed',
+            ],
+            DenialResolutionHint::statusesForCode('CO-29')
+        );
+        $this->assertSame(
+            ['Open', 'Closed'],
+            DenialResolutionHint::statusesForCode('CO-18')
+        );
+        $this->assertSame(
+            [
+                'Open',
+                'Under Review',
+                'Pending Information',
+                'Correction Required',
+                'Resubmitted',
+                'Payment Received',
+                'Resolved',
+            ],
+            DenialResolutionHint::statusesForCode('CO-22 / PR-22')
+        );
+        $this->assertSame(
+            [
+                'Open',
+                'Under Review',
+                'Pending Information',
+                'Correction Required',
+                'Resubmitted',
+                'Resolved',
+            ],
+            DenialResolutionHint::statusesForCode('CO-27')
+        );
+        $this->assertSame(
+            [
+                'Open',
+                'Under Review',
+                'Correction Required',
+                'Corrected',
+                'Resubmitted',
+                'Payment Received',
+                'Resolved',
+            ],
+            DenialResolutionHint::statusesForCode('CO-16')
+        );
+        $this->assertSame([], DenialResolutionHint::statusesForCode('PR-45'));
+    }
+
+    public function testDenialStatusFilterMapsExistingStatusesToOpenClosedAndManual(): void
+    {
+        $this->assertSame(['Open', 'Closed', 'Manual'], DenialResolutionHint::statusFilterOptions());
+        $this->assertTrue(DenialResolutionHint::statusMatchesFilter('Open', 'Open'));
+        $this->assertTrue(DenialResolutionHint::statusMatchesFilter('Under Review', 'Open'));
+        $this->assertFalse(DenialResolutionHint::statusMatchesFilter('Resolved', 'Open'));
+        $this->assertTrue(DenialResolutionHint::statusMatchesFilter('Payment Received', 'Closed'));
+        $this->assertTrue(DenialResolutionHint::statusMatchesFilter('Adjusted/Write-Off', 'Closed'));
+        $this->assertTrue(DenialResolutionHint::statusMatchesFilter('Closed', 'Closed'));
+        $this->assertTrue(DenialResolutionHint::statusMatchesFilter('Manual', 'Manual'));
+        $this->assertFalse(DenialResolutionHint::statusMatchesFilter('Manual', 'Open'));
+        $this->assertFalse(DenialResolutionHint::statusMatchesFilter('Open', 'Manual'));
+        $this->assertFalse(DenialResolutionHint::statusMatchesFilter('Open', 'Unknown'));
+    }
+
     // -------------------------------------------------------------------------
     // Fixtures
     // -------------------------------------------------------------------------

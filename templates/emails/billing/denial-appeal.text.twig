@@ -1,0 +1,16 @@
+Dear Appeals Team,
+
+Please review the denial report below and prepare the applicable appeal.
+
+Report: {{ report_title }}
+Generated: {{ generated_at }}
+
+{% if summary %}
+Denial Details:
+{{ summary }}
+{% else %}
+No denial detail rows were available.
+{% endif %}
+
+Thank you,
+OpenEMR Billing Team

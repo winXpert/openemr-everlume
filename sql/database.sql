@@ -3303,6 +3303,24 @@ CREATE TABLE `insurance_companies` (
 -- --------------------------------------------------------
 
 --
+-- Table structure for table `insurance_timely_filing`
+--
+
+DROP TABLE IF EXISTS `insurance_timely_filing`;
+CREATE TABLE `insurance_timely_filing` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `insurance_company_id` int(11) NOT NULL,
+  `filing_limit` varchar(100) NOT NULL,
+  `notes` text DEFAULT NULL,
+  `date_created` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `last_updated` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `insurance_company_id` (`insurance_company_id`)
+) ENGINE=InnoDB;
+
+-- --------------------------------------------------------
+
+--
 -- Table structure for table `insurance_data`
 --
 

@@ -35,6 +35,8 @@ function newpatient_report($pid, $encounter, $cols, $id): void
     while ($result = sqlFetchArray($res)) {
         $hasAccess = (empty($result['sensitivity']) || AclMain::aclCheckCore('sensitivities', $result['sensitivity']));
         $calendar_category = (new AppointmentService())->getOneCalendarCategory($result['pc_catid']);
+        $categoryName = trim((string)($calendar_category[0]['pc_catname'] ?? ''));
+        $category = $categoryName !== '' ? xl_appt_category($categoryName) : xl('Unknown category');
 
         if ($hasAccess) {
             $reason = $result['reason'];
@@ -62,7 +64,7 @@ function newpatient_report($pid, $encounter, $cols, $id): void
         }
 
         $encounterRecord = [
-            'category' => xl_appt_category($calendar_category[0]['pc_catname']),
+            'category' => $category,
             'reason' => $reason,
             'provider' => $provider,
             'referringProvider' => $referringProvider,

@@ -115,6 +115,14 @@ function post_process(menu_entries)
         {
             setTarget(curEntry,targets[curEntry.label]);
         }
+        if(curEntry.url && curEntry.url.indexOf('patient_encounter_viewer.php')!==-1)
+        {
+            curEntry.target='patient_encounter_viewer';
+        }
+        else if(curEntry.url && curEntry.url.indexOf('timely_filing.php')!==-1)
+        {
+            curEntry.target='timely_filing';
+        }
         post_process(curEntry.children);
     }
 }

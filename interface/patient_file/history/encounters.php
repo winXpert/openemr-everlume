@@ -151,6 +151,9 @@ function showDocument(&$drow): void
   // show date
     echo "<td>" . text(oeFormatShortDate($docdate)) . "</td>\n";
 
+  // Keep the document row aligned with the encounter column.
+    echo "<td></td>\n";
+
   // show associated issue, if any
     echo "<td>";
     if ($auth_med) {
@@ -350,6 +353,7 @@ window.onload = function() {
             <thead>
                 <tr class='text'>
                     <th scope="col"><?php echo xlt('Date'); ?></th>
+                    <th scope="col"><?php echo xlt('Encounter'); ?></th>
 
                     <?php if ($billing_view) { ?>
                         <th class='billing_note' scope="col"><?php echo xlt('Billing Note'); ?></th>
@@ -406,7 +410,8 @@ window.onload = function() {
                 $queryarr = [$pid];
                 $query = "SELECT d.id, d.type, d.url, d.name as document_name, d.docdate, d.list_id, d.encounter_id, c.name " .
                 "FROM documents AS d, categories_to_documents AS cd, categories AS c WHERE " .
-                "d.foreign_id = ? AND cd.document_id = d.id AND c.id = cd.category_id ";
+                "d.foreign_id = ? AND d.encounter_id IS NOT NULL AND d.encounter_id <> 0 " .
+                "AND cd.document_id = d.id AND c.id = cd.category_id ";
                 if ($issue) {
                     $query .= "AND d.list_id = ? ";
                     $queryarr[] = $issue;
@@ -533,6 +538,7 @@ window.onload = function() {
 
                     // show encounter date
                     echo "<td class='align-top' data-toggle='tooltip' data-placement='top' title='" . attr(xl('View encounter') . ' ' . $pid . "." . $result4['encounter']) . "'>" . text(oeFormatShortDate($raw_encounter_date)) . "</td>\n";
+                    echo "<td class='align-top'>" . text((string)$result4['encounter']) . "</td>\n";
 
                 if ($billing_view) {
                     // Show billing note that you can click on to edit.

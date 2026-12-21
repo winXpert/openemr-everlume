@@ -1,0 +1,15 @@
+<p>Dear Appeals Team,</p>
+
+<p>Please review the denial report below and prepare the applicable appeal.</p>
+
+<p><strong>Report:</strong> {{ report_title }}<br>
+<strong>Generated:</strong> {{ generated_at }}</p>
+
+{% if summary %}
+<p><strong>Denial Details</strong></p>
+<pre style="white-space: pre-wrap;">{{ summary }}</pre>
+{% else %}
+<p>No denial detail rows were available.</p>
+{% endif %}
+
+<p>Thank you,<br>OpenEMR Billing Team</p>

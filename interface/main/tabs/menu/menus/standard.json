@@ -1694,6 +1694,42 @@
                         ]
                     },
                     {
+                        "label": "Patient Encounter Viewer",
+                        "menu_id": "rep0",
+                        "target": "patient_encounter_viewer",
+                        "url": "/interface/reports/patient_encounter_viewer.php",
+                        "children": [],
+                        "requirement": 0,
+                        "acl_req": [
+                            "acct",
+                            "rep_a"
+                        ]
+                    },
+                    {
+                        "label": "Denial New",
+                        "menu_id": "rep0",
+                        "target": "rep",
+                        "url": "/interface/reports/denial_new.php",
+                        "children": [],
+                        "requirement": 0,
+                        "acl_req": [
+                            "acct",
+                            "rep_a"
+                        ]
+                    },
+                    {
+                        "label": "Timely Filing",
+                        "menu_id": "rep0",
+                        "target": "timely_filing",
+                        "url": "/interface/reports/timely_filing.php",
+                        "children": [],
+                        "requirement": 0,
+                        "acl_req": [
+                            "acct",
+                            "rep_a"
+                        ]
+                    },
+                    {
                         "label": "Pat Ledger",
                         "menu_id": "rep0",
                         "target": "rep",

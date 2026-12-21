@@ -25,7 +25,7 @@
 </ul>
 <div class="tab-content px-1">
 {% for t,data in ins %}
-<div class="tab-pane {{ loop.first ? "active" }}" id="{{ t|attr }}" role="tabpanel" aria-labelledby="{{ t|attr }}-tab">
+<div class="tab-pane {{ t == 'primary' ? "active" : "" }}" id="{{ t|attr }}" role="tabpanel" aria-labelledby="{{ t|attr }}-tab">
     {% for c in data.policies %}
         <div class="tab-pagination-pane {{ not loop.first ? "d-none" }}" id="{{ t|attr }}-{{ c.id|attr }}">
             <div class="text-primary pb-2 pt-1">
