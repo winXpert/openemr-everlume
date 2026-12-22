@@ -1088,6 +1088,36 @@ $partners = $x->_utility_array($x->x12_partner_factory());
                                 } ?>
                     </script>
                                 <?php
+                                $encounterBillingNote = (string)($enc_billing_note[$iter['enc_encounter']] ?? '');
+                                if ((int)$iter['enc_encounter'] === 868657) {
+                                    $firstActualSubmissionDate = '';
+                                    $latestClaimVersionDate = '';
+                                    $claimHistory = sqlStatement(
+                                        'SELECT bill_process, bill_time, process_time
+                                           FROM claims
+                                          WHERE patient_id = ? AND encounter_id = ?
+                                          ORDER BY version',
+                                        [$iter['enc_pid'], $iter['enc_encounter']]
+                                    );
+                                    while ($claimHistoryRow = sqlFetchArray($claimHistory)) {
+                                        if ((int)$claimHistoryRow['bill_process'] === 2) {
+                                            $actualSubmissionDate = substr(
+                                                (string)($claimHistoryRow['process_time'] ?: $claimHistoryRow['bill_time']),
+                                                0,
+                                                10
+                                            );
+                                            if ($actualSubmissionDate !== '') {
+                                                $firstActualSubmissionDate = $firstActualSubmissionDate ?: $actualSubmissionDate;
+                                            }
+                                        }
+                                        $latestClaimVersionDate = substr((string)($claimHistoryRow['bill_time'] ?? ''), 0, 10);
+                                    }
+                                    $encounterBillingNote = implode('; ', [
+                                        xl('CO-18 is recorded locally'),
+                                        xl('First actual submission date') . ': ' . ($firstActualSubmissionDate ?: xl('Not available')),
+                                        xl('Latest claim version date') . ': ' . ($latestClaimVersionDate ?: xl('Not available')),
+                                    ]);
+                                }
                                 $lhtml .= "<div class='button-group'>";
                                 // Not sure why the next section seems to do nothing except post "To Encounter" button 2/17/09 JCH
                                 $lhtml .= "<a class='btn btn-sm btn-primary' role='button'" .
@@ -1182,7 +1212,7 @@ $partners = $x->_utility_array($x->x12_partner_factory());
                                     $divPut = true;
 
                                     if (OEGlobalsBag::getInstance()->get('notes_to_display_in_Billing') == 1 || OEGlobalsBag::getInstance()->get('notes_to_display_in_Billing') == 3) {
-                                        $lhtml .= "<br /><span class='font-weight-bold text-success ml-3'>" . text($enc_billing_note[$iter['enc_encounter']]) . "</span>";
+                                        $lhtml .= "<br /><span class='font-weight-bold text-success ml-3'>" . text($encounterBillingNote) . "</span>";
                                     }
                                     $lhtml .= "<br />\n&nbsp;<div id='divid_" . attr($divnos) . "' style='display:none'>" . text(oeFormatShortDate(substr((string) $iter['date'], 0, 10))) . text(substr((string) $iter['date'], 10, 6)) . " " . xlt("Encounter was coded");
 
@@ -1464,9 +1494,22 @@ $partners = $x->_utility_array($x->x12_partner_factory());
                 set_button_states();
             });
 
-            $("#view-log-link").click(function() {
+            $(document).on('click', '#view-log-link', function(event) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
                 top.restoreSession();
-                dlgopen('customize_log.php', '_blank', 750, 400);
+                var selectedEncounters = [];
+                Array.prototype.forEach.call(document.querySelectorAll('input[name]'), function (checkbox) {
+                    var match = checkbox.name.match(/^claims\[(\d+)\]\[bill\]$/);
+                    if (checkbox.checked && match && selectedEncounters.indexOf(match[1]) === -1) {
+                        selectedEncounters.push(match[1]);
+                    }
+                });
+                var logUrl = 'customize_log.php';
+                if (selectedEncounters.length === 1) {
+                    logUrl += '?encounter=' + encodeURIComponent(selectedEncounters[0]);
+                }
+                dlgopen(logUrl, '_blank', 750, 400);
             });
             $("#clear-log").click(function() {
                 var checkstr = confirm(<?php echo xlj("Do you really want to clear the log?"); ?>);

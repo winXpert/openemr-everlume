@@ -1,0 +1,56 @@
+{% for appeal in appeals %}
+RE: FORMAL APPEAL - CLAIM DENIAL FOR {{ appeal.denial_code }}
+
+Patient Name: {{ appeal.patient_name ?: 'Not available' }}
+Patient ID / Member ID: {{ appeal.member_id ?: 'Not available in OpenEMR' }}
+Claim Number: {{ appeal.claim_number ?: 'Not available' }}
+Date of Service: {{ appeal.dos ?: 'Not available' }}
+Date of Original Claim Submission: {{ appeal.submission_date ?: 'Not available' }}
+Payer: {{ appeal.payer_name ?: 'Not available' }}
+Provider Name: {{ appeal.provider_name ?: appeal.facility_name ?: 'Not available' }}
+Total Billed Amount: ${{ appeal.billed_amount ?: 'Not available' }}
+
+To: Claims Appeals Department
+
+Dear Claims Reviewer,
+
+We are writing to formally appeal the denial of the above-referenced claim under denial code {{ appeal.denial_code }}.
+
+{% if appeal.denial_code == 'CO-16' %}
+This code indicates that information on the claim may be missing, incomplete, or invalid; it does not identify the specific information at issue. Please review any associated remittance advice remark code and compare the submitted claim with the supporting records. We request reconsideration if the records show the submitted information met payer requirements. If a correction is required, please advise the appropriate corrected-claim process.
+{% elseif appeal.denial_code == 'CO-18' %}
+This code indicates that the claim or service may have been treated as a duplicate. Please compare it with any prior submission for the same date of service and service, and verify the prior claim's receipt and adjudication status. We request reconsideration if the records support that this claim is distinct or that the prior submission was not resolved.
+{% elseif appeal.denial_code == 'CO-22' %}
+This code indicates that another payer may be responsible under coordination-of-benefits rules. Please review the coverage order and any applicable primary-payer adjudication records for the date of service. We request reconsideration if the coverage and coordination records establish this payer's responsibility.
+{% elseif appeal.denial_code == 'CO-27' %}
+This code indicates that the service may have occurred after coverage ended. Please verify the member's eligibility and the coverage effective and termination dates for the date of service. We request reconsideration if the eligibility or enrollment records show that coverage was active.
+{% elseif appeal.denial_code == 'CO-29' %}
+{% if appeal.timeliness == 'within' %}
+OpenEMR records show an original claim submission date of {{ appeal.submission_date }}. This date is within the payer filing limit currently configured in OpenEMR ({{ appeal.payer_filing_limit }} days). Please verify the applicable contract limit and review the original electronic submission and clearinghouse acceptance records.
+{% elseif appeal.timeliness == 'outside' %}
+OpenEMR records show an original claim submission date of {{ appeal.submission_date }}. We respectfully request review for any applicable exception, documented timely-filing evidence, or payer-side processing issue and reconsideration under the payer's appeal policy.
+{% else %}
+OpenEMR records show the original claim submission date listed above, but the available report data does not confirm the payer's timely-filing limit. Please review the applicable contract and original electronic submission and clearinghouse acceptance records.
+{% endif %}
+{% else %}
+The available denial code identifies a payer-specific issue. Please review the complete remittance advice, including any associated remark code, and compare it with the claim and supporting records. We request reconsideration if those records support payment under the member's benefits and provider contract.
+{% endif %}
+
+We respectfully request review of the claim and applicable supporting records. Please reconsider the denial when the records support payment, or advise which additional information or correction is required under the payer's appeal policy.
+
+Thank you for your time and consideration.
+
+Sincerely,
+
+{{ appeal.facility_name ?: appeal.provider_name ?: 'Provider / Billing Department' }}
+Contact Number: {{ appeal.contact_phone ?: 'Not available' }}
+Fax Number: {{ appeal.contact_fax ?: 'Not available' }}
+Provider NPI: {{ appeal.provider_npi ?: 'Not available' }}
+
+INTERNAL DRAFTING NOTE: This generated email does not attach claim or supporting records. Attach appropriate evidence and use the payer's applicable appeal submission method before forwarding it.
+{% if not loop.last %}
+
+----------------------------------------------------------------
+
+{% endif %}
+{% endfor %}

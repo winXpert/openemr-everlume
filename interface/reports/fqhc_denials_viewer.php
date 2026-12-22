@@ -77,23 +77,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'send_
     $sender = 'khyatipleverlumesolutions@gmail.com';
     $recipient = 'khyatipleverlumesolutions@gmail.com';
 
-    $summary = trim((string)($_POST['summary'] ?? ''));
-    $templateData = [
-        'recipient' => $recipient,
-        'report_title' => $reportTitle,
-        'summary' => $summary,
-        'generated_at' => date('Y-m-d H:i:s'),
-    ];
-
     try {
         $twig = ServiceContainer::getTwig();
-        $htmlBody = $twig->render('emails/billing/denial-appeal.html.twig', $templateData);
-        $textBody = $twig->render('emails/billing/denial-appeal.text.twig', $templateData);
+        $selectedEmailDenialCode = strtoupper(fqhcExtractDenialCode((string)($_POST['denial_code'] ?? '')));
+        $postedAppeals = json_decode((string)($_POST['appeals'] ?? ''), true);
+        if (!is_array($postedAppeals) || $postedAppeals === []) {
+            throw new RuntimeException(xl('No appeal details were provided.'));
+        }
+
+        $clean = static function (mixed $value): string {
+            return is_scalar($value)
+                ? trim((string)preg_replace('/[\x00-\x1F\x7F]/', ' ', (string)$value))
+                : '';
+        };
+        $appeals = [];
+        foreach (array_slice($postedAppeals, 0, 100) as $appeal) {
+            if (
+                !is_array($appeal)
+                || !is_scalar($appeal['denial_code'] ?? null)
+                || !is_scalar($appeal['resolution_action'] ?? null)
+                || strcasecmp(trim((string)$appeal['resolution_action']), 'Appeal') !== 0
+            ) {
+                continue;
+            }
+            $denialCode = strtoupper(fqhcExtractDenialCode((string)$appeal['denial_code']));
+            if ($denialCode === '' || ($selectedEmailDenialCode !== '' && $denialCode !== $selectedEmailDenialCode)) {
+                continue;
+            }
+            $appeals[] = [
+                'denial_code' => $denialCode,
+                'resolution_action' => 'Appeal',
+                'patient_name' => $clean($appeal['patient_name'] ?? ''),
+                'member_id' => $clean($appeal['member_id'] ?? ''),
+                'claim_number' => $clean($appeal['claim_number'] ?? ''),
+                'dos' => $clean($appeal['dos'] ?? ''),
+                'submission_date' => $clean($appeal['submission_date'] ?? ''),
+                'provider_name' => $clean($appeal['provider_name'] ?? ''),
+                'billed_amount' => $clean($appeal['billed_amount'] ?? ''),
+                'facility_name' => $clean($appeal['facility_name'] ?? ''),
+                'contact_phone' => $clean($appeal['contact_phone'] ?? ''),
+                'contact_fax' => $clean($appeal['contact_fax'] ?? ''),
+                'provider_npi' => $clean($appeal['provider_npi'] ?? ''),
+                'payer_name' => $clean($appeal['payer_name'] ?? ''),
+                'payer_filing_limit' => $clean($appeal['payer_filing_limit'] ?? ''),
+                'timeliness' => in_array(($appeal['timeliness'] ?? ''), ['within', 'outside'], true)
+                    ? $appeal['timeliness']
+                    : 'unknown',
+            ];
+        }
+        if ($appeals === []) {
+            throw new RuntimeException(xl('No appeal-action cases matched the selected denial code.'));
+        }
+        $templateData = ['appeals' => $appeals];
+        if ($selectedEmailDenialCode === 'CO-29') {
+            $htmlBody = $twig->render('emails/billing/denial-appeal-co29.html.twig', $templateData);
+            $textBody = $twig->render('emails/billing/denial-appeal-co29.text.twig', $templateData);
+            $subject = 'RE: FORMAL APPEAL - CLAIM DENIAL FOR CO-29 (TIMELY FILING)';
+        } else {
+            $htmlBody = $twig->render('emails/billing/denial-appeal-formal.html.twig', $templateData);
+            $textBody = $twig->render('emails/billing/denial-appeal-formal.text.twig', $templateData);
+            $subject = 'RE: FORMAL APPEAL - CLAIM DENIAL';
+            if ($selectedEmailDenialCode !== '') {
+                $subject .= ' ' . $selectedEmailDenialCode;
+            }
+        }
+
         $mail = new MyMailer(true);
         $mail->setFrom($sender);
         $mail->addReplyTo($sender);
         $mail->addAddress($recipient);
-        $mail->Subject = 'Denial Appeal - ' . $reportTitle;
+        $mail->Subject = $subject;
         $mail->msgHTML($htmlBody);
         $mail->AltBody = $textBody;
         $mail->isHTML(true);
@@ -314,8 +367,26 @@ $activitySql = <<<'SQL'
         rp.fname AS rendering_provider_fname,
         rp.mname AS rendering_provider_mname,
         rp.lname AS rendering_provider_lname,
+        COALESCE(rp.npi, '') AS rendering_provider_npi,
         e.date AS dos,
         COALESCE(ic.name, NULLIF(TRIM(ins.plan_name), ''), 'Patient / Unknown Payer') AS payer_name,
+        COALESCE(NULLIF(TRIM(ins.policy_number), ''), '') AS member_id,
+        COALESCE((
+            SELECT MAX(NULLIF(TRIM(a2.payer_claim_number), ''))
+              FROM ar_activity AS a2
+             WHERE a2.pid = a.pid
+               AND a2.encounter = a.encounter
+               AND COALESCE(a2.payer_type, 0) = COALESCE(a.payer_type, 0)
+               AND (a2.deleted IS NULL OR a2.deleted = 0)
+        ), '') AS payer_claim_number,
+        COALESCE((
+            SELECT SUM(COALESCE(b2.fee, 0) * COALESCE(NULLIF(b2.units, 0), 1))
+              FROM billing AS b2
+             WHERE b2.pid = a.pid AND b2.encounter = a.encounter AND b2.activity = 1
+        ), 0) AS total_billed_amount,
+        COALESCE(fac.name, '') AS appeal_facility_name,
+        COALESCE(fac.phone, '') AS appeal_contact_phone,
+        COALESCE(fac.fax, '') AS appeal_contact_fax,
         s.payer_id AS payer_company_id,
         s.created_time AS session_post_time,
         CAST(a.session_id AS CHAR) AS payment_ids,
@@ -323,6 +394,7 @@ $activitySql = <<<'SQL'
     FROM ar_activity AS a
     LEFT JOIN patient_data AS p ON p.pid = a.pid
     LEFT JOIN form_encounter AS e ON e.pid = a.pid AND e.encounter = a.encounter
+    LEFT JOIN facility AS fac ON fac.id = e.facility_id
     LEFT JOIN users AS rp ON rp.id = COALESCE(
         (
             SELECT NULLIF(b2.provider_id, 0)
@@ -423,8 +495,42 @@ $claimSql = <<<'SQL'
         rp.fname AS rendering_provider_fname,
         rp.mname AS rendering_provider_mname,
         rp.lname AS rendering_provider_lname,
+        COALESCE(rp.npi, '') AS rendering_provider_npi,
         e.date AS dos,
         COALESCE(ic.name, 'Patient / Unknown Payer') AS payer_name,
+        COALESCE((
+            SELECT NULLIF(TRIM(ins2.policy_number), '')
+              FROM insurance_data AS ins2
+             WHERE ins2.pid = c.patient_id
+               AND ins2.provider = CAST(COALESCE(
+                   NULLIF(c.payer_id, 0),
+                   (SELECT c3.payer_id FROM claims AS c3
+                     WHERE c3.patient_id = c.patient_id AND c3.encounter_id = c.encounter_id
+                       AND c3.version < c.version AND c3.payer_id > 0
+                     ORDER BY c3.version DESC LIMIT 1)
+               ) AS CHAR)
+               AND ins2.type = CASE c.payer_type
+                   WHEN 1 THEN 'primary' WHEN 2 THEN 'secondary' WHEN 3 THEN 'tertiary'
+                   ELSE ins2.type END
+               AND (ins2.date <= DATE(COALESCE(e.date, c.bill_time)) OR ins2.date IS NULL)
+               AND (ins2.date_end >= DATE(COALESCE(e.date, c.bill_time)) OR ins2.date_end IS NULL)
+             ORDER BY ins2.date DESC, ins2.id DESC LIMIT 1
+        ), '') AS member_id,
+        COALESCE((
+            SELECT MAX(NULLIF(TRIM(a2.payer_claim_number), ''))
+              FROM ar_activity AS a2
+             WHERE a2.pid = c.patient_id AND a2.encounter = c.encounter_id
+               AND COALESCE(a2.payer_type, 0) = COALESCE(c.payer_type, 0)
+               AND (a2.deleted IS NULL OR a2.deleted = 0)
+        ), '') AS payer_claim_number,
+        COALESCE((
+            SELECT SUM(COALESCE(b2.fee, 0) * COALESCE(NULLIF(b2.units, 0), 1))
+              FROM billing AS b2
+             WHERE b2.pid = c.patient_id AND b2.encounter = c.encounter_id AND b2.activity = 1
+        ), 0) AS total_billed_amount,
+        COALESCE(fac.name, '') AS appeal_facility_name,
+        COALESCE(fac.phone, '') AS appeal_contact_phone,
+        COALESCE(fac.fax, '') AS appeal_contact_fax,
         COALESCE(
             NULLIF(c.payer_id, 0),
             (
@@ -458,6 +564,7 @@ $claimSql = <<<'SQL'
        LEFT JOIN patient_data AS p ON p.pid = c.patient_id
        LEFT JOIN form_encounter AS e
          ON e.pid = c.patient_id AND e.encounter = c.encounter_id
+       LEFT JOIN facility AS fac ON fac.id = e.facility_id
        LEFT JOIN users AS rp ON rp.id = COALESCE(NULLIF(b.provider_id, 0), e.provider_id)
        LEFT JOIN insurance_companies AS ic ON ic.id = COALESCE(
            NULLIF(c.payer_id, 0),
@@ -861,6 +968,43 @@ function fqhcDate(mixed $value): string
     return $value === '' ? '' : substr($value, 0, 10);
 }
 
+function fqhcClaimSubmissionTimeline(int $pid, int $encounter): array
+{
+    $timeline = [
+        'first_submission_date' => '',
+        'last_submission_date' => '',
+        'latest_claim_version' => 0,
+        'latest_claim_version_date' => '',
+        'latest_bill_process' => 0,
+    ];
+    $result = sqlStatement(
+        'SELECT version, bill_process, bill_time, process_time
+           FROM claims
+          WHERE patient_id = ? AND encounter_id = ?
+          ORDER BY version',
+        [$pid, $encounter]
+    );
+    while ($claim = sqlFetchArray($result)) {
+        $version = (int)($claim['version'] ?? 0);
+        $billProcess = (int)($claim['bill_process'] ?? 0);
+        $billTime = (string)($claim['bill_time'] ?? '');
+        if ($billProcess === 2) {
+            $submissionDate = fqhcDate(($claim['process_time'] ?? '') ?: $billTime);
+            if ($submissionDate !== '') {
+                $timeline['first_submission_date'] = $timeline['first_submission_date'] ?: $submissionDate;
+                $timeline['last_submission_date'] = $submissionDate;
+            }
+        }
+        if ($version >= $timeline['latest_claim_version']) {
+            $timeline['latest_claim_version'] = $version;
+            $timeline['latest_claim_version_date'] = fqhcDate($billTime);
+            $timeline['latest_bill_process'] = $billProcess;
+        }
+    }
+
+    return $timeline;
+}
+
 function fqhcOriginalEncounterMatches(array $row, bool $useCache = true): array
 {
     static $cache = [];
@@ -1152,6 +1296,21 @@ function fqhcFilingDateDetails(array $row, string $denialCode): array
         $details[] = xlt('Filing limit comparison is unavailable because the DOS or submission date is not available.');
     }
     return $details;
+}
+
+function fqhcSubmissionTimeliness(array $row): string
+{
+    $dos = DateTimeImmutable::createFromFormat('!Y-m-d', fqhcDate($row['dos'] ?? ''));
+    $submissionDate = DateTimeImmutable::createFromFormat('!Y-m-d', fqhcDate($row['claim_submission_date'] ?? ''));
+    $filingLimit = fqhcParseFilingLimitDays(trim((string)($row['payer_filing_limit'] ?? '')));
+    if (!$dos || !$submissionDate || $filingLimit === null) {
+        return 'unknown';
+    }
+    if ($submissionDate < $dos) {
+        return 'within';
+    }
+
+    return $dos->diff($submissionDate)->days <= $filingLimit['maximum'] ? 'within' : 'outside';
 }
 
 function fqhcCo27EligibilityDetails(array $row, string $denialCode): array
@@ -1759,33 +1918,58 @@ function fqhcCo22DashboardPayerDetails(array $row, string $denialCode): array
                         fqhcHideLoader();
                         scheduleOverflowUpdate();
 
-                        var summaryRows = [];
+                        var appealRows = [];
+                        var appealKeys = {};
                         table.querySelectorAll('tbody tr').forEach(function (row) {
                             var cells = row.querySelectorAll('td');
                             if (cells.length >= 17) {
-                                summaryRows.push([
-                                    'Patient/PID: ' + (cells[0].innerText || '').trim(),
-                                    'Encounter: ' + (cells[1].innerText || '').trim(),
-                                    'DOS: ' + (cells[3].innerText || '').trim(),
-                                    'Payer: ' + (cells[4].innerText || '').trim(),
-                                    'CPT/HCPCS: ' + (cells[5].innerText || '').trim(),
-                                    'Denial Code: ' + (cells[6].innerText || '').trim(),
-                                    'Status: ' + (cells[9].innerText || '').trim(),
-                                    'Reason: ' + (cells[10].innerText || '').trim(),
-                                    'Action: ' + (cells[11].innerText || '').trim(),
-                                    'Details: ' + (cells[16].innerText || '').trim()
-                                ].join(' | '));
+                                if (
+                                    (row.dataset.appealAction || '').trim().toLowerCase() !== 'appeal'
+                                    || !row.dataset.appealDenial
+                                ) {
+                                    return;
+                                }
+                                var denialCode = row.dataset.appealDenial;
+                                var appealKey = (row.dataset.appealClaimNumber || row.dataset.appealPatientName + '|' + row.dataset.appealDos)
+                                    + '|' + denialCode;
+                                if (appealKeys[appealKey]) {
+                                    return;
+                                }
+                                appealKeys[appealKey] = true;
+                                appealRows.push({
+                                    denial_code: denialCode,
+                                    resolution_action: row.dataset.appealAction,
+                                    patient_name: row.dataset.appealPatientName || '',
+                                    member_id: row.dataset.appealMemberId || '',
+                                    claim_number: row.dataset.appealClaimNumber || '',
+                                    dos: row.dataset.appealDos || '',
+                                    submission_date: row.dataset.appealSubmissionDate || '',
+                                    provider_name: row.dataset.appealProviderName || '',
+                                    billed_amount: row.dataset.appealBilledAmount || '',
+                                    facility_name: row.dataset.appealFacilityName || '',
+                                    contact_phone: row.dataset.appealContactPhone || '',
+                                    contact_fax: row.dataset.appealContactFax || '',
+                                    provider_npi: row.dataset.appealProviderNpi || '',
+                                    payer_name: row.dataset.appealPayerName || '',
+                                    payer_filing_limit: row.dataset.appealPayerFilingLimit || '',
+                                    timeliness: row.dataset.appealTimeliness || 'unknown'
+                                });
                             }
                         });
-                        if (summaryRows.length > 100) {
-                            summaryRows = summaryRows.slice(0, 100);
+                        if (appealRows.length === 0) {
+                            var noAppealsMessage = document.createElement('div');
+                            noAppealsMessage.className = 'alert alert-info mt-3';
+                            noAppealsMessage.textContent = 'No rows with Action "Appeal" were found. No email was sent.';
+                            runDenialHintsButton.parentNode.appendChild(noAppealsMessage);
+                            return;
                         }
 
                         var csrfInput = document.querySelector('input[name="csrf_token_form"]');
                         var formData = new URLSearchParams();
                         formData.set('action', 'send_denial_appeal');
                         formData.set('csrf_token_form', csrfInput ? csrfInput.value : '');
-                        formData.set('summary', summaryRows.join("\n"));
+                        formData.set('denial_code', document.getElementById('denial_code').value);
+                        formData.set('appeals', JSON.stringify(appealRows.slice(0, 100)));
 
                         fetch(window.location.pathname, {
                             method: 'POST',
@@ -2251,6 +2435,10 @@ function fqhcCo22DashboardPayerDetails(array $row, string $denialCode): array
                     trim((string)($row['rendering_provider_mname'] ?? '')),
                     trim((string)($row['rendering_provider_lname'] ?? '')),
                 ], static fn($value) => $value !== '')));
+                $appealClaimNumber = trim((string)($row['payer_claim_number'] ?? ''));
+                if ($appealClaimNumber === '') {
+                    $appealClaimNumber = 'OpenEMR encounter ' . (string)($row['encounter'] ?? '');
+                }
                 $filingDateDetails = fqhcFilingDateDetails($row, $denialCode);
                 $co27EligibilityDetails = fqhcCo27EligibilityDetails($row, $denialCode);
                 $co22DashboardPayerDetails = fqhcCo22DashboardPayerDetails($row, $denialCode);
@@ -2264,8 +2452,28 @@ function fqhcCo22DashboardPayerDetails(array $row, string $denialCode): array
                 $originalEncounters = $resolutionState['original_encounters'];
                 $insurancePaid = $resolutionState['insurance_paid'];
                 $denialResolution = $resolutionState['resolution'];
+                $co18SubmissionTimeline = $isCo18Row && (int)($row['encounter'] ?? 0) === 868657
+                    ? fqhcClaimSubmissionTimeline((int)($row['pid'] ?? 0), 868657)
+                    : [];
                 ?>
-                <tr>
+                <tr
+                    data-appeal-denial="<?php echo attr(strtoupper(fqhcExtractDenialCode($denialCode))); ?>"
+                    data-appeal-action="<?php echo attr($showSimulatedWriteoffAction ? 'Writeoff' : (string)($denialResolution['action'] ?? '')); ?>"
+                    data-appeal-patient-name="<?php echo attr($patientName); ?>"
+                    data-appeal-member-id="<?php echo attr(trim((string)($row['member_id'] ?? ''))); ?>"
+                    data-appeal-payer-name="<?php echo attr(trim((string)($row['payer_name'] ?? ''))); ?>"
+                    data-appeal-claim-number="<?php echo attr($appealClaimNumber); ?>"
+                    data-appeal-dos="<?php echo attr($displayDos); ?>"
+                    data-appeal-submission-date="<?php echo attr(fqhcDate($row['claim_submission_date'] ?? '')); ?>"
+                    data-appeal-provider-name="<?php echo attr($renderingProviderName); ?>"
+                    data-appeal-billed-amount="<?php echo attr(number_format((float)($row['total_billed_amount'] ?? 0), 2, '.', '')); ?>"
+                    data-appeal-facility-name="<?php echo attr(trim((string)($row['appeal_facility_name'] ?? ''))); ?>"
+                    data-appeal-contact-phone="<?php echo attr(trim((string)($row['appeal_contact_phone'] ?? ''))); ?>"
+                    data-appeal-contact-fax="<?php echo attr(trim((string)($row['appeal_contact_fax'] ?? ''))); ?>"
+                    data-appeal-provider-npi="<?php echo attr(trim((string)($row['rendering_provider_npi'] ?? ''))); ?>"
+                    data-appeal-payer-filing-limit="<?php echo attr(trim((string)($row['payer_filing_limit'] ?? ''))); ?>"
+                    data-appeal-timeliness="<?php echo attr(fqhcSubmissionTimeliness($row)); ?>"
+                >
                     <td>
                         <?php echo text($patientName !== '' ? $patientName : 'Unknown'); ?><br><small><?php echo text((string)($row['pid'] ?? '')); ?></small>
                     </td>
@@ -2477,12 +2685,20 @@ function fqhcCo22DashboardPayerDetails(array $row, string $denialCode): array
                                 <?php } ?>
                             <?php } elseif ($isSameEncounterResubmission) { ?>
                                 <br><small>
-                                    <?php echo xlt('This is a resubmission for the same encounter.'); ?>
-                                    <?php echo xlt('Prior submitted claim'); ?> v<?php echo text((string)$priorSubmittedClaimVersion); ?>;
-                                    <?php echo xlt('denied claim'); ?> v<?php echo text((string)$claimVersion); ?>.
                                     <?php if ((int)($row['encounter'] ?? 0) === 868657) { ?>
-                                        <?php echo xlt('First submission date'); ?>: <?php echo text(fqhcDate($row['claim_submission_date'] ?? '') ?: xlt('Not available')); ?>;
-                                        <?php echo xlt('Resubmission / CO-18 claim version date'); ?>: <?php echo text(fqhcDate($row['post_time'] ?? '') ?: xlt('Not available')); ?>.
+                                        <?php echo xlt('Local claim version follows an earlier submission.'); ?>
+                                        <?php echo xlt('First actual submission date'); ?>:
+                                        <?php echo text($co18SubmissionTimeline['first_submission_date'] ?: xlt('Not available')); ?>;
+                                        <?php echo xlt('Last actual submission date'); ?>:
+                                        <?php echo text($co18SubmissionTimeline['last_submission_date'] ?: xlt('Not available')); ?>;
+                                        <?php echo xlt('Latest claim version'); ?> v<?php echo text((string)$co18SubmissionTimeline['latest_claim_version']); ?>,
+                                        <?php echo xlt('version date'); ?>:
+                                        <?php echo text($co18SubmissionTimeline['latest_claim_version_date'] ?: xlt('Not available')); ?>
+                                        (<?php echo xlt((int)$co18SubmissionTimeline['latest_bill_process'] === 2 ? 'transmitted' : 'not recorded as transmitted'); ?>).
+                                    <?php } else { ?>
+                                        <?php echo xlt('This is a resubmission for the same encounter.'); ?>
+                                        <?php echo xlt('Prior submitted claim'); ?> v<?php echo text((string)$priorSubmittedClaimVersion); ?>;
+                                        <?php echo xlt('denied claim'); ?> v<?php echo text((string)$claimVersion); ?>.
                                     <?php } ?>
                                 </small>
                             <?php } else { ?>

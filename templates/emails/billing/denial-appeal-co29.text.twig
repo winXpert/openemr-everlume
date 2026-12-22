@@ -1,0 +1,45 @@
+{% for appeal in appeals %}
+RE: FORMAL APPEAL - CLAIM DENIAL FOR CO-29 (TIMELY FILING)
+
+Patient Name: {{ appeal.patient_name ?: 'Not available' }}
+Patient ID / Member ID: {{ appeal.member_id ?: 'Not available in OpenEMR' }}
+Claim Number: {{ appeal.claim_number ?: 'Not available' }}
+Date of Service: {{ appeal.dos ?: 'Not available' }}
+Date of Original Claim Submission: {{ appeal.submission_date ?: 'Not available' }}
+Provider Name: {{ appeal.provider_name ?: appeal.facility_name ?: 'Not available' }}
+Total Billed Amount: ${{ appeal.billed_amount ?: 'Not available' }}
+
+To: Claims Appeals Department
+
+Dear Claims Reviewer,
+
+We are writing to formally appeal the denial of the above-referenced claim under denial code CO-29 - The time limit for filing has expired.
+
+{% if appeal.timeliness == 'within' %}
+OpenEMR records show an original claim submission date of {{ appeal.submission_date }}. This date is within the payer filing limit currently configured in OpenEMR ({{ appeal.payer_filing_limit }} days). Please verify the applicable contract limit and review the original electronic submission and clearinghouse acceptance records.
+{% elseif appeal.timeliness == 'outside' %}
+OpenEMR records show an original claim submission date of {{ appeal.submission_date }}. We respectfully request review for any applicable exception, documented timely-filing evidence, or payer-side processing issue and reconsideration under the payer's appeal policy.
+{% else %}
+OpenEMR records show the original claim submission date listed above, but the available report data does not confirm the payer's timely-filing limit. Please review the applicable contract and original electronic submission and clearinghouse acceptance records.
+{% endif %}
+
+We respectfully request that your department review the supporting proof of submission and reconsider the denial. If the claim was not received or processed correctly on the payer's end, please consider the original submission documentation when determining the appropriate resolution.
+
+Thank you for your time and consideration.
+
+Sincerely,
+
+{{ appeal.facility_name ?: appeal.provider_name ?: 'Provider / Billing Department' }}
+Contact Number: {{ appeal.contact_phone ?: 'Not available' }}
+Fax Number: {{ appeal.contact_fax ?: 'Not available' }}
+Provider NPI: {{ appeal.provider_npi ?: 'Not available' }}
+
+Claims Appeals Fax: 1-855-350-8671
+
+INTERNAL DRAFTING NOTE: This generated email does not attach submission or clearinghouse records. Attach supporting evidence before forwarding it to the payer.
+{% if not loop.last %}
+
+----------------------------------------------------------------
+
+{% endif %}
+{% endfor %}
