@@ -882,7 +882,7 @@ $lastMatchingRows = [];
 $requestedPage = max(1, (int)($_GET['page'] ?? 1));
 $requestedPageOffset = ($requestedPage - 1) * $pageSize;
 $excludedDemoCo18RowsSql = " WHERE NOT (
-    encounter IN (440998, 457322, 444905, 786834, 414348, 704545)
+    encounter IN (440998, 444905, 786834, 414348, 704545)
     AND (
         UPPER(REPLACE(TRIM(COALESCE(denial_code, '')), '_', '-'))
             REGEXP '(^|[^A-Z0-9])CO-18([^A-Z0-9]|$)'
