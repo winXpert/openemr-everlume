@@ -238,28 +238,21 @@ if (isset($_POST["mode"])) {
 <?php include_once(OEGlobalsBag::getInstance()->getSrcDir() . "/ajax/payment_ajax_jav.inc.php"); ?>
 
 <script>
-    function refreshSearch() {
-        top.restoreSession();
-        GoToPaymentPage(document.getElementById('page').value);
-    }
-
     $(function () {
     <?php if (!empty($_POST['mode']) && ($_POST['mode'] == 'SearchPayment')) { ?>
         $("html").animate({ scrollTop: $("div table.table").offset().top }, 800);
     <?php } ?>
 
-        $(".medium_modal").on('click', function (e) {
+        $(document).on('click', 'a.medium_modal', function (e) {
             e.preventDefault();
             e.stopPropagation();
-            dlgopen('', '', 'modal-full', 800, '', '', {
+            dlgopen(this.getAttribute('href'), '', 'modal-full', 800, false, '', {
                 buttons: [
                     {text: <?php echo xlj('Close'); ?>, close: true, style: 'default btn-sm'}
                 ],
                 allowResize: false,
                 sizeHeight: '',
-                onClosed: 'refreshSearch',
-                type: 'iframe',
-                url: $(this).attr('href')
+                type: 'iframe'
             });
         });
 
